@@ -1,0 +1,188 @@
+package io.github.shuangxingtian.proxyvane.ui;
+
+import android.os.Bundle;
+import android.view.LayoutInflater;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.fragment.app.Fragment;
+import androidx.recyclerview.widget.ItemTouchHelper;
+import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.recyclerview.widget.RecyclerView;
+
+import com.google.android.material.snackbar.Snackbar;
+import io.github.shuangxingtian.proxyvane.R;
+import io.github.shuangxingtian.proxyvane.data.ConfigStore;
+import io.github.shuangxingtian.proxyvane.model.AppConfig;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.function.Consumer;
+import java.util.List;
+
+/** A screen with a list of warm cards that can be added to, reordered by dragging, and deleted by swiping. */
+abstract class EditableListFragment<T> extends Fragment implements ConfigStore.Listener {
+    private ConfigStore store;
+    private final List<T> displayed = new ArrayList<>();
+    private RowAdapter<T> adapter;
+    private TextView empty;
+    /** True while this screen changes the config itself, so it does not refresh on its own change. */
+    private boolean changing;
+
+    abstract int titleRes();
+
+    abstract int emptyRes();
+
+    abstract int footerRes();
+
+    abstract List<T> items(AppConfig config);
+
+    abstract void bind(T item, int position, TextView title, TextView subtitle, TextView badge);
+
+    /** Opens the editor for the item, or for a new one when the item is null. */
+    abstract void open(@Nullable T item);
+
+    /** A view shown above the list, or null. */
+    @Nullable
+    View header(LayoutInflater inflater, ViewGroup parent) {
+        return null;
+    }
+
+    void remove(AppConfig config, T item) {
+        items(config).remove(item);
+    }
+
+    ConfigStore store() {
+        return store;
+    }
+
+    @Nullable
+    @Override
+    public View onCreateView(@NonNull LayoutInflater inflater, @Nullable ViewGroup container, @Nullable Bundle state) {
+        store = ConfigStore.get(requireContext());
+        View view = inflater.inflate(R.layout.fragment_list, container, false);
+        ((TextView) view.findViewById(R.id.title)).setText(titleRes());
+        ((TextView) view.findViewById(R.id.footer)).setText(footerRes());
+        empty = view.findViewById(R.id.empty);
+        empty.setText(emptyRes());
+        view.findViewById(R.id.add).setOnClickListener(button -> open(null));
+
+        FrameLayout headerHolder = view.findViewById(R.id.header);
+        View header = header(inflater, headerHolder);
+        if (header != null) {
+            headerHolder.addView(header);
+        }
+
+        adapter = new RowAdapter<>(displayed, this::bind, this::open);
+        RecyclerView list = view.findViewById(R.id.list);
+        list.setLayoutManager(new LinearLayoutManager(requireContext()));
+        list.setAdapter(adapter);
+        new ItemTouchHelper(new Touch(view)).attachToRecyclerView(list);
+        return view;
+    }
+
+    @Override
+    public void onStart() {
+        super.onStart();
+        store.addListener(this);
+        refresh();
+    }
+
+    @Override
+    public void onStop() {
+        store.removeListener(this);
+        super.onStop();
+    }
+
+    @Override
+    public void onConfigChanged() {
+        if (!changing) {
+            refresh();
+        }
+    }
+
+    private void refresh() {
+        displayed.clear();
+        displayed.addAll(items(store.config()));
+        adapter.notifyDataSetChanged();
+        updateEmpty();
+    }
+
+    private void updateEmpty() {
+        empty.setVisibility(adapter.getItemCount() == 0 ? View.VISIBLE : View.GONE);
+    }
+
+    private boolean change(Consumer<AppConfig> change) {
+        changing = true;
+        try {
+            return store.update(change);
+        } finally {
+            changing = false;
+        }
+    }
+
+    private final class Touch extends ItemTouchHelper.SimpleCallback {
+        private final View root;
+        private AppConfig dragSource;
+
+        Touch(View root) {
+            super(ItemTouchHelper.UP | ItemTouchHelper.DOWN, ItemTouchHelper.LEFT | ItemTouchHelper.RIGHT);
+            this.root = root;
+        }
+
+        /** Reorders only the displayed list while the row is dragged. It is saved when the drag ends. */
+        @Override
+        public boolean onMove(@NonNull RecyclerView list, @NonNull RecyclerView.ViewHolder from,
+                              @NonNull RecyclerView.ViewHolder to) {
+            int fromPos = from.getBindingAdapterPosition();
+            int toPos = to.getBindingAdapterPosition();
+            if (fromPos == RecyclerView.NO_POSITION || toPos == RecyclerView.NO_POSITION) {
+                return false;
+            }
+            if (dragSource == null) dragSource = store.config();
+            Collections.swap(displayed, fromPos, toPos);
+            adapter.notifyItemMoved(fromPos, toPos);
+            return true;
+        }
+
+        @Override
+        public void clearView(@NonNull RecyclerView list, @NonNull RecyclerView.ViewHolder holder) {
+            super.clearView(list, holder);
+            AppConfig source = dragSource;
+            dragSource = null;
+            if (source == null) return;
+            if (source == store.config() && !displayed.equals(items(source))) {
+                change(config -> {
+                    items(config).clear();
+                    items(config).addAll(displayed);
+                });
+            }
+            refresh();
+        }
+
+        @Override
+        public void onSwiped(@NonNull RecyclerView.ViewHolder holder, int direction) {
+            int position = holder.getBindingAdapterPosition();
+            if (position == RecyclerView.NO_POSITION) {
+                return;
+            }
+            T item = displayed.get(position);
+            if (!change(config -> remove(config, items(config).get(position)))) {
+                refresh();
+                return;
+            }
+            displayed.clear();
+            displayed.addAll(items(store.config()));
+            adapter.notifyItemRemoved(position);
+            updateEmpty();
+            Snackbar.make(root, R.string.deleted, Snackbar.LENGTH_LONG).setAction(R.string.undo, view -> {
+                change(config -> items(config).add(Math.min(position, items(config).size()), item));
+                refresh();
+            }).show();
+        }
+    }
+}

@@ -1,0 +1,79 @@
+name: ProxyVane
+options:
+  bundleIdPrefix: io.github.shuangxingtian.proxyvane.ios
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+configFiles:
+  Debug: Config.xcconfig
+  Release: Config.xcconfig
+
+settings:
+  base:
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "3"
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+
+schemes:
+  ProxyVane:
+    build:
+      targets:
+        ProxyVane: all
+        Tunnel: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+
+targets:
+  ProxyVane:
+    type: application
+    platform: iOS
+    sources:
+      - path: ProxyVane/App
+      - path: ProxyVane/Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.shuangxingtian.proxyvane.ios
+        CODE_SIGN_ENTITLEMENTS: ProxyVane/App/ProxyVane.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: ProxyVane
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+    dependencies:
+      - target: Tunnel
+        embed: true
+
+  Tunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ProxyVane/Tunnel
+      - path: ProxyVane/Shared
+    info:
+      path: ProxyVane/Tunnel/Info.plist
+      properties:
+        CFBundleDisplayName: ProxyVane Tunnel
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+    dependencies:
+      # produced by Vendor/build-hev.sh
+      - framework: Vendor/HevSocks5Tunnel.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.shuangxingtian.proxyvane.ios.tunnel
+        CODE_SIGN_ENTITLEMENTS: ProxyVane/Tunnel/Tunnel.entitlements
+        OTHER_LDFLAGS: "-lresolv"
+        SWIFT_OBJC_BRIDGING_HEADER: ProxyVane/Tunnel/Tunnel-Bridging-Header.h

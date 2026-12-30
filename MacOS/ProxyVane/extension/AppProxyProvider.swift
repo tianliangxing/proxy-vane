@@ -1,0 +1,1589 @@
+import NetworkExtension
+import Foundation
+
+class AppProxyProvider: NETransparentProxyProvider {
+    
+    // one log entry, kept as an enum so we don't allocate a dictionary per line,
+    // the dict is only built when the gui drains a batch
+    private enum LogEntry {
+        case connection(proto: String, process: String, destination: String, port: String, proxy: String)
+        case activity(timestamp: String, level: String, message: String)
+
+        func toDict() -> [String: String] {
+            switch self {
+            case let .connection(proto, process, destination, port, proxy):
+                return ["type": "connection", "protocol": proto, "process": process,
+                        "destination": destination, "port": port, "proxy": proxy]
+            case let .activity(timestamp, level, message):
+                return ["type": "activity", "timestamp": timestamp, "level": level, "message": message]
+            }
+        }
+    }
+
+    // circular buffer for logs, avoids shifting the whole array on every pop
+    private static let logCapacity = 500
+    private var logBuffer = [LogEntry?](repeating: nil, count: AppProxyProvider.logCapacity)
+    private var logHead = 0
+    private var logTail = 0
+    private var logCount = 0
+    private let logQueueLock = NSLock()
+    private let dateFormatter: ISO8601DateFormatter = ISO8601DateFormatter()
+    
+    // cache by pid + pid version so we don't call proc_pidpath on every
+    // connection. the version changes when a pid is reused, so a new process
+    // never inherits the previous owner's name
+    private struct ProcessIdentity {
+        let name: String   // file name of the executable, what the logs show
+        let path: String   // full path of the executable, what a rule with a path is compared with
+    }
+    private var pidCache: [UInt64: ProcessIdentity] = [:]
+    private let pidCacheLock = NSLock()
+    private static let pidCacheMaxSize = 256
+    
+    private func getProcessIdentity(from metaData: NEFlowMetaData) -> ProcessIdentity? {
+        guard let auditTokenData = metaData.sourceAppAuditToken else {
+            return nil
+        }
+        guard auditTokenData.count == MemoryLayout<audit_token_t>.size else {
+            return nil
+        }
+        
+        let (pid, pidVersion) = auditTokenData.withUnsafeBytes { ptr -> (pid_t, UInt32) in
+            guard let baseAddress = ptr.baseAddress else { return (0, 0) }
+            let token = baseAddress.assumingMemoryBound(to: UInt32.self)
+            return (pid_t(token[5]), token[7])
+        }
+        
+        guard pid > 0 else { return nil }
+        let key = (UInt64(UInt32(pid)) << 32) | UInt64(pidVersion)
+        
+        pidCacheLock.lock()
+        if let cached = pidCache[key] {
+            pidCacheLock.unlock()
+            return cached
+        }
+        pidCacheLock.unlock()
+
+        var pathBuffer = [Int8](repeating: 0, count: Int(MAXPATHLEN))
+        guard proc_pidpath(pid, &pathBuffer, UInt32(MAXPATHLEN)) > 0 else {
+            return nil
+        }
+        
+        let fullPath = String(cString: pathBuffer)
+        let identity = ProcessIdentity(name: (fullPath as NSString).lastPathComponent, path: fullPath)
+        
+        // store in cache, evict everything if full - processes rarely hit this
+        pidCacheLock.lock()
+        if pidCache.count >= AppProxyProvider.pidCacheMaxSize {
+            pidCache.removeAll(keepingCapacity: true)
+        }
+        pidCache[key] = identity
+        pidCacheLock.unlock()
+        
+        return identity
+    }
+    
+    // guarded by its own lock, the old OSAtomic compare-and-swap setter could
+    // silently no-op if the stored value wasn't the exact expected one
+    private var _trafficLoggingEnabled = true
+    private let trafficLoggingLock = NSLock()
+    private var trafficLoggingEnabled: Bool {
+        get { trafficLoggingLock.lock(); defer { trafficLoggingLock.unlock() }; return _trafficLoggingEnabled }
+        set { trafficLoggingLock.lock(); _trafficLoggingEnabled = newValue; trafficLoggingLock.unlock() }
+    }
+    
+    typealias CompiledRule = (rule: ProxyRule, matcher: ProxyRule.Matcher)
+    // Swift arrays and dictionaries share storage until the next mutation. A flow
+    // keeps the same version from rule selection through proxy lookup.
+    struct RoutingSnapshot {
+        var rules: [CompiledRule] = []
+        var configs: [String: StoredProxyConfig] = [:]
+    }
+    final class RoutingTable {
+        private let lock = NSLock()
+        private var current = RoutingSnapshot()
+        private var nextRuleId: UInt32 = 1
+
+        func snapshot() -> RoutingSnapshot {
+            lock.lock()
+            defer { lock.unlock() }
+            return current
+        }
+
+        func replace(rules: [CompiledRule]? = nil, configs: [String: StoredProxyConfig]? = nil) {
+            lock.lock()
+            defer { lock.unlock() }
+            if let configs { current.configs = configs }
+            if let rules {
+                current.rules = rules.map { item in
+                    var rule = item.rule
+                    rule.ruleId = nextRuleId
+                    nextRuleId &+= 1
+                    return (rule, item.matcher)
+                }
+            }
+        }
+
+        func append(_ rule: inout ProxyRule) {
+            lock.lock()
+            defer { lock.unlock() }
+            rule.ruleId = nextRuleId
+            nextRuleId &+= 1
+            current.rules.append((rule, ProxyRule.Matcher(rule)))
+        }
+
+        func clearRules() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            let count = current.rules.count
+            current.rules.removeAll()
+            return count
+        }
+    }
+    private let routing = RoutingTable()
+
+    struct RoutingReplacementError: Error, Equatable {
+        let message: String
+    }
+
+    static func buildRoutingReplacement(
+        rawRules: [[String: Any]],
+        rawConfigs: [[String: Any]]?,
+        replaceBoth: Bool
+    ) -> Result<(rules: [CompiledRule], configs: [String: StoredProxyConfig]?), RoutingReplacementError> {
+        var built: [CompiledRule] = []
+        built.reserveCapacity(rawRules.count)
+        for (idx, dict) in rawRules.enumerated() {
+            guard let ruleData = try? JSONSerialization.data(withJSONObject: dict),
+                  let rule = try? JSONDecoder().decode(ProxyRule.self, from: ruleData) else {
+                return .failure(RoutingReplacementError(message: "Invalid rule at index \(idx)"))
+            }
+            built.append((rule, ProxyRule.Matcher(rule)))
+        }
+        guard built.count == rawRules.count else {
+            return .failure(RoutingReplacementError(message: "Incomplete rule list"))
+        }
+
+        if !replaceBoth {
+            return .success((rules: built, configs: nil))
+        }
+
+        guard let configs = rawConfigs else {
+            return .failure(RoutingReplacementError(message: "Missing proxy configs for replaceRouting"))
+        }
+        var replacement: [String: StoredProxyConfig] = [:]
+        for (idx, entry) in configs.enumerated() {
+            guard let id = entry["id"] as? String, !id.isEmpty else {
+                return .failure(RoutingReplacementError(message: "Proxy config at index \(idx) has an empty or missing id"))
+            }
+            guard replacement[id] == nil else {
+                return .failure(RoutingReplacementError(message: "Duplicate proxy config id '\(id)'"))
+            }
+            guard let proxy = StoredProxyConfig(entry) else {
+                return .failure(RoutingReplacementError(message: "Invalid proxy or chain config '\(id)'"))
+            }
+            replacement[id] = proxy
+        }
+        for (idx, item) in built.enumerated() {
+            let action = item.rule.action
+            if action != "DIRECT" && action != "BLOCK" && replacement[action] == nil {
+                return .failure(RoutingReplacementError(
+                    message: "Rule at index \(idx) references missing proxy config id '\(action)'"
+                ))
+            }
+        }
+        return .success((rules: built, configs: replacement))
+    }
+    
+    struct StoredProxyConfig {
+        let type: String
+        let host: String
+        let port: Int
+        let username: String?
+        let password: String?
+        let sendDomain: Bool   // hand the proxy the host name instead of the ip when it is known
+        // a chain: the proxies the traffic goes through, in order. empty for an ordinary proxy
+        let hops: [StoredProxyConfig]
+
+        static let chainType = "chain"
+        static let maxChainHops = 6   // the same limit as the app (ProxyChain.maxHops)
+
+        init(type: String, host: String, port: Int, username: String?, password: String?, sendDomain: Bool, hops: [StoredProxyConfig] = []) {
+            self.type = type; self.host = host; self.port = port
+            self.username = username; self.password = password; self.sendDomain = sendDomain
+            self.hops = hops
+        }
+
+        // reads one entry of the setProxyConfigs message. a chain needs 2 to 6 hops that are all ordinary
+        // proxies, and anything else is refused here, whatever the app sent
+        init?(_ dict: [String: Any], isHop: Bool = false) {
+            guard let type = dict["proxyType"] as? String,
+                  let host = dict["proxyHost"] as? String,
+                  let port = dict["proxyPort"] as? Int else { return nil }
+            var hops: [StoredProxyConfig] = []
+            if type.lowercased() == Self.chainType {
+                guard !isHop, let raw = dict["chainHops"] as? [[String: Any]],
+                      (2...Self.maxChainHops).contains(raw.count) else { return nil }
+                hops = raw.compactMap { StoredProxyConfig($0, isHop: true) }
+                guard hops.count == raw.count else { return nil }
+            }
+            self.init(type: type, host: host, port: port,
+                      username: dict["proxyUsername"] as? String,
+                      password: dict["proxyPassword"] as? String,
+                      // an app that doesn't send the key keeps the old behavior (ip)
+                      sendDomain: dict["sendDomainToProxy"] as? Bool ?? false,
+                      hops: hops)
+        }
+
+        // the proxies a connection is made through, one for an ordinary proxy
+        var route: [StoredProxyConfig] { hops.isEmpty ? [self] : hops }
+    }
+    // problems that would repeat on every connection are reported once per proxy list
+    private let warningLock = NSLock()
+    private var warnedKeys = Set<String>()
+
+    private func resetWarnings() {
+        warningLock.lock()
+        warnedKeys.removeAll()
+        warningLock.unlock()
+    }
+
+    private func warnOnce(_ key: String, _ message: String) {
+        warningLock.lock()
+        let isNew = warnedKeys.insert(key).inserted
+        warningLock.unlock()
+        if isNew { log(message, level: "ERROR") }
+    }
+    
+    private func log(_ message: String, level: String = "INFO") {
+        logQueueLock.lock()
+        let ts = dateFormatter.string(from: Date())
+        appendLogLocked(.activity(timestamp: ts, level: level, message: message))
+        logQueueLock.unlock()
+    }
+
+    // the extension's own life cycle: to the unified log, which survives the extension, and to the
+    // activity log, which the app shows while it is connected
+    private func diag(_ message: String, level: String = "INFO") {
+        ProviderDiagnostics.note(message, error: level == "ERROR")
+        log(message, level: level)
+    }
+
+    private func appendLog(_ entry: LogEntry) {
+        logQueueLock.lock()
+        appendLogLocked(entry)
+        logQueueLock.unlock()
+    }
+
+    private func appendLogLocked(_ entry: LogEntry) {
+        logBuffer[logTail] = entry
+        logTail = (logTail + 1) % AppProxyProvider.logCapacity
+        if logCount < AppProxyProvider.logCapacity {
+            logCount += 1
+        } else {
+            // buffer full, bump head to drop the oldest entry
+            logHead = (logHead + 1) % AppProxyProvider.logCapacity
+        }
+    }
+
+    override func startProxy(options: [String : Any]?, completionHandler: @escaping (Error?) -> Void) {
+        let settings = NETransparentProxyNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+        
+        let allTrafficRule = NENetworkRule(
+            remoteNetwork: nil,
+            remotePrefix: 0,
+            localNetwork: nil,
+            localPrefix: 0,
+            protocol: .any,
+            direction: .outbound
+        )
+        
+        // a rule with no address matches everything except loopback, so the loopback networks are named
+        // explicitly. TCP only: a udp flow has no destination when it arrives, so it could not be told
+        // apart from other udp. A loopback connection only matches a rule that has "include localhost"
+        // ticked, anything else goes direct and shows up in the connection log.
+        let loopbackV4 = NENetworkRule(
+            remoteNetwork: NWHostEndpoint(hostname: "127.0.0.0", port: "0"),
+            remotePrefix: 8,
+            localNetwork: nil,
+            localPrefix: 0,
+            protocol: .TCP,
+            direction: .outbound
+        )
+        let loopbackV6 = NENetworkRule(
+            remoteNetwork: NWHostEndpoint(hostname: "::1", port: "0"),
+            remotePrefix: 128,
+            localNetwork: nil,
+            localPrefix: 0,
+            protocol: .TCP,
+            direction: .outbound
+        )
+
+        settings.includedNetworkRules = [allTrafficRule, loopbackV4, loopbackV6]
+
+        startUDPSweepTimer()
+        diag("Tunnel starting")
+
+        self.setTunnelNetworkSettings(settings) { [weak self] error in
+            if let error = error {
+                self?.diag("Could not apply the tunnel network settings: \(error.localizedDescription)", level: "ERROR")
+            } else {
+                self?.diag("Tunnel started")
+            }
+            completionHandler(error)
+        }
+    }
+    
+    override func stopProxy(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        diag("Tunnel stopping: \(ProviderDiagnostics.text(for: reason))")
+        udpSweepTimer?.cancel()
+        udpSweepTimer = nil
+        sweepHandshakes(all: true)
+        udpLock.lock()
+        let all = Array(udpAssociations.values)
+        udpAssociations.removeAll()
+        udpLock.unlock()
+        for a in all {
+            a.release()
+        }
+        completionHandler()
+    }
+    
+    // one association per udp flow, holds both channels so we tear the whole thing
+    // down together when any side goes away
+    private final class UDPAssociation {
+        let clientFlow: NEAppProxyUDPFlow
+        let controlConnection: NWTCPConnection  // socks5 tcp control channel, keeps the association alive
+        let udpSession: NWUDPSession            // relay channel to the socks server
+        let displayName: String
+        var loggedDestinations = Set<String>()  // dedupe connection logs, bounded
+        var isTornDown = false
+        private var lastActivity = Date()
+        private let activityLock = NSLock()
+
+        // per-packet work is the hot path for quic/video, so the socks5 header for
+        // a destination and the endpoint for a relay source are built once and
+        // reused. both are capped so they can't grow forever.
+        struct HostPort: Hashable { let host: String; let port: UInt16 }
+        var headerCache: [HostPort: Data] = [:]
+        var endpointCache: [UInt64: (host: String, port: UInt16)] = [:]
+        static let cacheLimit = 64
+
+        func touch() {
+            activityLock.lock(); lastActivity = Date(); activityLock.unlock()
+        }
+
+        func idleTime() -> TimeInterval {
+            activityLock.lock(); defer { activityLock.unlock() }
+            return Date().timeIntervalSince(lastActivity)
+        }
+
+        // NWUDPSession keeps its read handler after cancel(), and that handler
+        // refers back to this association, so the whole graph (association,
+        // session, tcp control connection, flow) used to stay alive after every
+        // udp flow. swap the handler out first, then cancel.
+        func release() {
+            udpSession.setReadHandler({ _, _ in }, maxDatagrams: 1)
+            controlConnection.cancel()
+            udpSession.cancel()
+        }
+
+        init(clientFlow: NEAppProxyUDPFlow, controlConnection: NWTCPConnection, udpSession: NWUDPSession, displayName: String) {
+            self.clientFlow = clientFlow
+            self.controlConnection = controlConnection
+            self.udpSession = udpSession
+            self.displayName = displayName
+        }
+    }
+    private var udpAssociations: [NEAppProxyUDPFlow: UDPAssociation] = [:]
+    private let udpLock = NSLock()
+
+    // udp has no close signal we can rely on (quic flows come and go), so idle
+    // associations are reaped here, otherwise each one pins a flow, a tcp
+    // control connection and a udp session for the life of the extension
+    private static let udpIdleTimeout: TimeInterval = 120
+    private var udpSweepTimer: DispatchSourceTimer?
+
+    private func startUDPSweepTimer() {
+        udpSweepTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 5, repeating: 5, leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.sweepHandshakes()
+            self.udpLock.lock()
+            let stale = self.udpAssociations.filter { $0.value.idleTime() > AppProxyProvider.udpIdleTimeout }.map { $0.key }
+            self.udpLock.unlock()
+            for flow in stale { self.teardownUDP(flow) }
+        }
+        timer.resume()
+        udpSweepTimer = timer
+    }
+
+    // tcp and udp proxy handshakes have no timeout of their own, so a proxy that
+    // accepts the connection and then goes quiet would pin the flow forever.
+    // entries are checked by the shared sweep timer, no per-flow timer is
+    // scheduled (a timer closure would hold the flow for its full delay even
+    // after the handshake succeeded, which adds up with quic churn)
+    private var pendingHandshakes: [ObjectIdentifier: (deadline: Date, flow: NEAppProxyFlow, connection: NWTCPConnection)] = [:]
+    private let handshakeLock = NSLock()
+    private static let handshakeTimeout: TimeInterval = 20
+    // grace between a client FIN and tearing the relay down, lets the upstream FIN flush
+    private static let halfCloseTimeout: TimeInterval = 3
+
+    private func armHandshakeTimeout(flow: NEAppProxyFlow, connection: NWTCPConnection) {
+        let deadline = Date().addingTimeInterval(AppProxyProvider.handshakeTimeout)
+        handshakeLock.lock()
+        pendingHandshakes[ObjectIdentifier(connection)] = (deadline, flow, connection)
+        handshakeLock.unlock()
+    }
+
+    // false means the sweep already timed it out and tore everything down
+    private func completeHandshake(_ connection: NWTCPConnection) -> Bool {
+        handshakeLock.lock()
+        defer { handshakeLock.unlock() }
+        return pendingHandshakes.removeValue(forKey: ObjectIdentifier(connection)) != nil
+    }
+
+    private func sweepHandshakes(now: Date = Date(), all: Bool = false) {
+        handshakeLock.lock()
+        let expired = pendingHandshakes.filter { all || $0.value.deadline <= now }
+        for key in expired.keys { pendingHandshakes.removeValue(forKey: key) }
+        handshakeLock.unlock()
+        for (_, entry) in expired {
+            entry.connection.cancel()
+            // a tcp flow must fail its connect (see FlowFailure), udp flows keep the clean close
+            let reason: Error? = entry.flow is NEAppProxyTCPFlow ? FlowFailure.timedOut : nil
+            entry.flow.closeReadWithError(reason)
+            entry.flow.closeWriteWithError(reason)
+        }
+    }
+
+    private func closeRelay(_ flow: NEAppProxyTCPFlow, _ connection: NWTCPConnection, error: Error? = nil) {
+        connection.cancel()
+        flow.closeReadWithError(error)
+        flow.closeWriteWithError(error)
+    }
+    
+    override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        guard let message = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any],
+              let action = message["action"] as? String else {
+            completionHandler?(nil)
+            return
+        }
+        
+        switch action {
+        case "getLogs":
+            logQueueLock.lock()
+            if logCount > 0 {
+                // all waiting entries at once: the app filters them (#315), so a busy second must not lose any here
+                let batchSize = logCount
+                var logsToSend: [[String: String]] = []
+                logsToSend.reserveCapacity(batchSize)
+                for _ in 0..<batchSize {
+                    if let entry = logBuffer[logHead] {
+                        logsToSend.append(entry.toDict())
+                    }
+                    logBuffer[logHead] = nil  // release the drained entry
+                    logHead = (logHead + 1) % AppProxyProvider.logCapacity
+                    logCount -= 1
+                }
+                logQueueLock.unlock()
+                completionHandler?(try? JSONSerialization.data(withJSONObject: logsToSend))
+            } else {
+                logQueueLock.unlock()
+                completionHandler?(nil)
+            }
+        case "setTrafficLogging":
+            if let enabled = message["enabled"] as? Bool {
+                trafficLoggingEnabled = enabled
+                let response = ["status": "ok"]
+                completionHandler?(try? JSONSerialization.data(withJSONObject: response))
+            } else {
+                completionHandler?(nil)
+            }
+        case "setProxyConfigs":
+            if let configs = message["configs"] as? [[String: Any]] {
+                var updated: [String: StoredProxyConfig] = [:]
+                for configDict in configs {
+                    guard let id = configDict["id"] as? String,
+                          let config = StoredProxyConfig(configDict) else { continue }
+                    updated[id] = config
+                }
+                routing.replace(configs: updated)
+                resetWarnings()
+                log("Proxy configs updated: \(updated.count) config(s)")
+            }
+            completionHandler?(try? JSONSerialization.data(withJSONObject: ["status": "ok"]))
+
+        case "addRule":
+            if let ruleData = try? JSONSerialization.data(withJSONObject: message),
+               var rule = try? JSONDecoder().decode(ProxyRule.self, from: ruleData) {
+                routing.append(&rule)
+
+                let response: [String: Any] = [
+                    "status": "ok",
+                    "ruleId": rule.ruleId,
+                    "processNames": rule.processNames,
+                    "targetHosts": rule.targetHosts,
+                    "targetPorts": rule.targetPorts,
+                    "protocol": rule.ruleProtocol.rawValue,
+                    "action": rule.action,
+                    "enabled": rule.enabled,
+                    "includeLocalhost": rule.includeLocalhost
+                ]
+                completionHandler?(try? JSONSerialization.data(withJSONObject: response))
+            } else {
+                let response = ["status": "error", "message": "Invalid rule format"]
+                completionHandler?(try? JSONSerialization.data(withJSONObject: response))
+            }
+        
+        case "setRules", "replaceRouting":
+            // replace the whole rule list in one step. the old way was clearRules
+            // followed by one addRule per rule, and any connection that arrived
+            // in between was matched against a half-built list (so it went direct)
+            guard let raw = message["rules"] as? [[String: Any]] else {
+                completionHandler?(try? JSONSerialization.data(withJSONObject: ["status": "error", "message": "Invalid rules payload"]))
+                return
+            }
+            let replaceBoth = message["action"] as? String == "replaceRouting"
+            let rawConfigs = message["configs"] as? [[String: Any]]
+            let builtResult = Self.buildRoutingReplacement(
+                rawRules: raw,
+                rawConfigs: rawConfigs,
+                replaceBoth: replaceBoth
+            )
+            let built: [CompiledRule]
+            let replacement: [String: StoredProxyConfig]?
+            switch builtResult {
+            case .success(let value):
+                built = value.rules
+                replacement = value.configs
+            case .failure(let err):
+                let errResponse: [String: Any] = ["status": "error", "message": err.message]
+                completionHandler?(try? JSONSerialization.data(withJSONObject: errResponse))
+                return
+            }
+            routing.replace(rules: built, configs: replacement)
+            if replaceBoth { resetWarnings() }
+            let response: [String: Any] = ["status": "ok", "count": built.count, "skipped": raw.count - built.count]
+            completionHandler?(try? JSONSerialization.data(withJSONObject: response))
+
+        case "clearRules":
+            let count = routing.clearRules()
+            let response: [String: Any] = ["status": "ok", "cleared": count]
+            completionHandler?(try? JSONSerialization.data(withJSONObject: response))
+        
+        case "clearConfig":
+            // drop the stored proxy configs so credentials don't sit in memory after stop
+            routing.replace(configs: [:])
+            resetWarnings()
+            completionHandler?(try? JSONSerialization.data(withJSONObject: ["status": "ok"]))
+        default:
+            completionHandler?(nil)
+        }
+    }
+    
+    override func sleep(completionHandler: @escaping () -> Void) {
+        completionHandler()
+    }
+    
+    override func wake() {
+    }
+    
+    override func handleNewFlow(_ flow: NEAppProxyFlow) -> Bool {
+        if let tcpFlow = flow as? NEAppProxyTCPFlow {
+            return handleTCPFlow(tcpFlow)
+        } else if let udpFlow = flow as? NEAppProxyUDPFlow {
+            // macOS delivers UDP through handleNewUDPFlow(_:initialRemoteFlowEndpoint:) (UDPFlowEndpoint.swift), which
+            // has the destination. this is only the fallback
+            return handleUDPFlow(udpFlow, host: "", port: 0)
+        }
+        return false
+    }
+    
+    private func handleTCPFlow(_ flow: NEAppProxyTCPFlow) -> Bool {
+        let metaData = flow.metaData
+        let processPath = metaData.sourceAppSigningIdentifier
+        
+        // never proxy our own traffic, it would loop
+        if processPath == "io.github.shuangxingtian.proxyvane" || processPath == "io.github.shuangxingtian.proxyvane.extension" {
+            return false
+        }
+
+        let remoteEndpoint = flow.remoteEndpoint
+        var destination = ""
+        var portNum: UInt16 = 0
+        var portStr = ""
+        
+        if let remoteHost = remoteEndpoint as? NWHostEndpoint {
+            destination = remoteHost.hostname
+            portStr = remoteHost.port
+            portNum = UInt16(portStr) ?? 0
+        } else {
+            destination = String(describing: remoteEndpoint)
+            portStr = "unknown"
+        }
+        
+        let identity = getProcessIdentity(from: metaData)
+        let processName = identity?.name
+        let displayName = processName ?? processPath
+        
+        // domains that resolved to this ip (from the dns proxy), used for domain
+        // rules and to show the hostname in the log instead of the raw ip
+        let domains = DNSMapStore.shared.domains(forIP: destination)
+        let logDest = domains.first ?? destination
+
+        // rules are always evaluated. a proxy config is only needed by a rule that
+        // routes to one, BLOCK and DIRECT rules work without any (they used to be
+        // skipped whenever no proxy was configured, so a lone BLOCK rule did nothing)
+        let snapshot = routing.snapshot()
+        let matchedRule = Self.selectRule(snapshot.rules, bundleId: processPath, processName: processName, executablePath: identity?.path, destination: destination, port: portNum, connectionProtocol: .tcp, checkIpPort: true, domains: domains)
+
+        if let rule = matchedRule {
+            switch rule.action {
+            case "DIRECT":
+                sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "Direct")
+                return false
+            case "BLOCK":
+                sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "BLOCK")
+                flow.closeReadWithError(nil)
+                flow.closeWriteWithError(nil)
+                return true
+            default:
+                let config = snapshot.configs[rule.action]
+                guard let config = config else {
+                    // rule points at a proxy that no longer exists. it still goes
+                    // direct, but say so instead of leaking silently
+                    warnOnce("missing:\(rule.action)", "A rule routes to a proxy that no longer exists, its traffic is going direct")
+                    sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "Direct")
+                    return false
+                }
+                sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: proxyLabel(config))
+                proxyTCPFlow(flow, destination: destination, port: portNum, config: config)
+                return true
+            }
+        } else {
+            sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "Direct (no rule)")
+            return false
+        }
+    }
+
+    // human readable label for the connection log, e.g. SOCKS5 127.0.0.1:1080
+    private func proxyLabel(_ config: StoredProxyConfig) -> String {
+        config.route.map { "\($0.type.uppercased()) \($0.host):\($0.port)" }.joined(separator: " > ")
+    }
+    
+    // host and port are the destination the flow started with: the peer of a connected socket, or the first datagram's
+    // destination of a socket that uses sendto. the rule is decided once, so a socket that later sends elsewhere keeps
+    // that decision. host is empty when macOS gave no destination, then the rule is matched on the app alone, as before
+    func handleUDPFlow(_ flow: NEAppProxyUDPFlow, host: String, port: UInt16) -> Bool {
+        let metaData = flow.metaData
+        let processPath = metaData.sourceAppSigningIdentifier
+        let identity = getProcessIdentity(from: metaData)
+        let processName = identity?.name
+        let displayName = processName ?? processPath
+        
+        if processPath == "io.github.shuangxingtian.proxyvane" || processPath == "io.github.shuangxingtian.proxyvane.extension" {
+            return false
+        }
+        
+        // rules first: udp BLOCK and DIRECT need no proxy at all. only a rule that
+        // sends udp through a proxy needs a socks5 one (http proxies can't carry udp)
+        let snapshot = routing.snapshot()
+        let hasAnySocks5 = snapshot.configs.values.contains { $0.type.lowercased() == "socks5" }
+
+        let known = !host.isEmpty && port != 0
+        let domains = known ? DNSMapStore.shared.domains(forIP: host) : []
+        let logDest = known ? (domains.first ?? host) : "unknown"
+        let logPort = known ? String(port) : "unknown"
+        let matchedRule = Self.selectRule(snapshot.rules, bundleId: processPath, processName: processName, executablePath: identity?.path, destination: host, port: port, connectionProtocol: .udp, checkIpPort: known, domains: domains)
+
+        if let rule = matchedRule {
+            let action = rule.action
+            switch action {
+            case "DIRECT":
+                sendLogToApp(protocol: "UDP", process: displayName, destination: logDest, port: logPort, proxy: "Direct")
+                return false
+            case "BLOCK":
+                sendLogToApp(protocol: "UDP", process: displayName, destination: logDest, port: logPort, proxy: "BLOCK")
+                // a handled flow that is never closed stays pinned in the extension
+                flow.closeReadWithError(nil)
+                flow.closeWriteWithError(nil)
+                return true
+            default:
+                let matched = snapshot.configs[action]
+                guard let socks5Config = matched else {
+                    warnOnce("missing:\(action)", "A rule routes to a proxy that no longer exists, its traffic is going direct")
+                    return false
+                }
+                guard socks5Config.type.lowercased() == "socks5" else {
+                    warnOnce("udp-http:\(action)", "UDP can't go through an HTTP proxy or a chain, UDP traffic for that rule is going direct")
+                    return false
+                }
+                flow.open(withLocalEndpoint: nil) { [weak self] error in
+                    guard let self = self else { return }
+                    // a closed flow here is normal churn (quic opening and dropping
+                    // udp/443 flows constantly), nothing to do and not worth logging
+                    if error != nil {
+                        return
+                    }
+                    // pass the resolved display name (curl), not the raw signing id (curl-<hash>)
+                    self.proxyUDPFlowViaSOCKS5(flow, displayName: displayName, socksHost: socks5Config.host, socksPort: socks5Config.port, username: socks5Config.username, password: socks5Config.password)
+                }
+                return true
+            }
+        } else {
+            // no rule matched. as before, only log it when udp proxying is possible
+            // at all, otherwise every mDNS/NTP flow would fill the log
+            if hasAnySocks5 {
+                sendLogToApp(protocol: "UDP", process: displayName, destination: logDest, port: logPort, proxy: "Direct (no rule)")
+            }
+            return false
+        }
+    }
+    
+    // handshake failed before an association existed, so drop the control
+    // connection and close the flow instead of leaking them
+    private func failUDPHandshake(_ clientFlow: NEAppProxyUDPFlow, _ tcpConnection: NWTCPConnection, _ reason: String) {
+        log(reason, level: "ERROR")
+        tcpConnection.cancel()
+        clientFlow.closeReadWithError(nil)
+        clientFlow.closeWriteWithError(nil)
+    }
+
+    private func proxyUDPFlowViaSOCKS5(_ clientFlow: NEAppProxyUDPFlow, displayName: String, socksHost: String, socksPort: Int, username: String?, password: String?) {
+        let proxyEndpoint = NWHostEndpoint(hostname: socksHost, port: String(socksPort))
+        let tcpConnection = createTCPConnection(to: proxyEndpoint, enableTLS: false, tlsParameters: nil, delegate: nil)
+        armHandshakeTimeout(flow: clientFlow, connection: tcpConnection)
+
+        // offer username/password auth when we have credentials, same as the tcp path
+        let useAuth = (username != nil && password != nil)
+        let greeting: [UInt8] = useAuth ? [0x05, 0x02, 0x00, 0x02] : [0x05, 0x01, 0x00]
+
+        tcpConnection.write(Data(greeting)) { [weak self] error in
+            guard let self = self else { return }
+
+            if let error = error {
+                self.failUDPHandshake(clientFlow, tcpConnection, "SOCKS5 UDP greeting failed: \(error.localizedDescription)")
+                return
+            }
+
+            tcpConnection.readMinimumLength(2, maximumLength: 2) { [weak self] data, error in
+                guard let self = self else { return }
+
+                if let error = error {
+                    self.failUDPHandshake(clientFlow, tcpConnection, "SOCKS5 UDP greeting response failed: \(error.localizedDescription)")
+                    return
+                }
+
+                guard let data = data, data.count == 2, data[0] == 0x05 else {
+                    self.failUDPHandshake(clientFlow, tcpConnection, "SOCKS5 UDP greeting response invalid")
+                    return
+                }
+
+                switch data[1] {
+                case 0x00:
+                    self.sendSOCKS5UDPAssociate(clientFlow: clientFlow, tcpConnection: tcpConnection, socksHost: socksHost, displayName: displayName)
+                case 0x02:
+                    self.sendSOCKS5UDPAuth(clientFlow: clientFlow, tcpConnection: tcpConnection, socksHost: socksHost, displayName: displayName, username: username ?? "", password: password ?? "")
+                default:
+                    self.failUDPHandshake(clientFlow, tcpConnection, "SOCKS5 UDP no acceptable auth method")
+                }
+            }
+        }
+    }
+
+    private func sendSOCKS5UDPAuth(clientFlow: NEAppProxyUDPFlow, tcpConnection: NWTCPConnection, socksHost: String, displayName: String, username: String, password: String) {
+        let user = Array(username.utf8), pass = Array(password.utf8)
+        guard user.count <= 255, pass.count <= 255 else {
+            self.failUDPHandshake(clientFlow, tcpConnection, "SOCKS5 UDP credentials too long")
+            return
+        }
+
+        var authData = Data()
+        authData.append(0x01)
+        authData.append(UInt8(user.count))
+        authData.append(contentsOf: user)
+        authData.append(UInt8(pass.count))
+        authData.append(contentsOf: pass)
+
+        tcpConnection.write(authData) { [weak self] error in
+            guard let self = self else { return }
+
+            if let error = error {
+                self.failUDPHandshake(clientFlow, tcpConnection, "SOCKS5 UDP auth write failed: \(error.localizedDescription)")
+                return
+            }
+
+            tcpConnection.readMinimumLength(2, maximumLength: 2) { [weak self] data, error in
+                guard let self = self else { return }
+
+                if let error = error {
+                    self.failUDPHandshake(clientFlow, tcpConnection, "SOCKS5 UDP auth response failed: \(error.localizedDescription)")
+                    return
+                }
+
+                guard let data = data, data.count == 2, data[1] == 0x00 else {
+                    self.failUDPHandshake(clientFlow, tcpConnection, "SOCKS5 UDP auth rejected")
+                    return
+                }
+
+                self.sendSOCKS5UDPAssociate(clientFlow: clientFlow, tcpConnection: tcpConnection, socksHost: socksHost, displayName: displayName)
+            }
+        }
+    }
+
+    private func sendSOCKS5UDPAssociate(clientFlow: NEAppProxyUDPFlow, tcpConnection: NWTCPConnection, socksHost: String, displayName: String) {
+        var request = Data()
+        request.append(0x05)
+        request.append(0x03)
+        request.append(0x00)
+        request.append(0x01)
+        request.append(contentsOf: [0, 0, 0, 0])
+        request.append(contentsOf: [0, 0])
+        
+        tcpConnection.write(request) { [weak self] error in
+            guard let self = self else { return }
+
+            if let error = error {
+                self.failUDPHandshake(clientFlow, tcpConnection, "SOCKS5 UDP ASSOCIATE failed: \(error.localizedDescription)")
+                return
+            }
+
+            self.readSOCKS5Reply(tcpConnection) { [weak self] reply in
+                guard let self = self else { return }
+
+                switch reply {
+                case .failed(let reason):
+                    self.failUDPHandshake(clientFlow, tcpConnection, "SOCKS5 UDP ASSOCIATE failed: \(reason)")
+                case .rejected(let rep):
+                    self.failUDPHandshake(clientFlow, tcpConnection, "SOCKS5 UDP ASSOCIATE rejected, REP=0x\(String(format: "%02x", rep)) (\(self.socksReplyReason(rep)))")
+                case .success(let data):
+                    let (parsedHost, relayPort) = self.parseSOCKS5Address(from: data, offset: 3)
+                    // many socks servers reply 0.0.0.0 meaning "reuse the control connection host"
+                    let relayHost = (parsedHost == "0.0.0.0" || parsedHost == "::" || parsedHost.isEmpty) ? socksHost : parsedHost
+                    guard relayPort != 0 else {
+                        self.failUDPHandshake(clientFlow, tcpConnection, "SOCKS5 UDP ASSOCIATE returned no relay port")
+                        return
+                    }
+                    self.relayUDPThroughSOCKS5(clientFlow: clientFlow, relayHost: relayHost, relayPort: relayPort, tcpConnection: tcpConnection, displayName: displayName)
+                }
+            }
+        }
+    }
+
+    private enum SOCKS5Reply {
+        case success(Data)       // the whole reply, VER REP RSV ATYP BND.ADDR BND.PORT
+        case rejected(UInt8)     // REP != 0
+        case failed(String)
+    }
+
+    // reads exactly n bytes, never more, so nothing the server sends after what we
+    // asked for (a banner from a server-first protocol) is consumed here
+    private func readExact(_ connection: NWTCPConnection, _ n: Int, completion: @escaping (Data?, Error?) -> Void) {
+        connection.readMinimumLength(n, maximumLength: n) { data, error in
+            if let error = error { completion(nil, error); return }
+            guard let data = data, data.count == n else { completion(nil, nil); return }
+            completion(data, nil)
+        }
+    }
+
+    // reads one SOCKS5 reply. the length depends on the address type (10 bytes for
+    // ipv4, 22 for ipv6, variable for a domain), reading a fixed 10 used to leave
+    // part of an ipv6/domain reply in the client's data and could swallow the
+    // first bytes the real server sent
+    private func readSOCKS5Reply(_ connection: NWTCPConnection, completion: @escaping (SOCKS5Reply) -> Void) {
+        readExact(connection, 4) { [weak self] header, error in
+            guard let self = self else { return }
+            if let error = error { completion(.failed(error.localizedDescription)); return }
+            guard let header = header, header[0] == 0x05 else { completion(.failed("invalid reply")); return }
+            guard header[1] == 0x00 else { completion(.rejected(header[1])); return }
+
+            func finish(_ rest: Data?, _ error: Error?, prefix: Data) {
+                if let error = error { completion(.failed(error.localizedDescription)); return }
+                guard let rest = rest else { completion(.failed("short reply")); return }
+                completion(.success(prefix + rest))
+            }
+
+            switch header[3] {
+            case 0x01:
+                self.readExact(connection, 6) { rest, error in finish(rest, error, prefix: header) }
+            case 0x04:
+                self.readExact(connection, 18) { rest, error in finish(rest, error, prefix: header) }
+            case 0x03:
+                self.readExact(connection, 1) { lenByte, error in
+                    guard let lenByte = lenByte else { completion(.failed(error?.localizedDescription ?? "short reply")); return }
+                    self.readExact(connection, Int(lenByte[0]) + 2) { rest, error in
+                        finish(rest, error, prefix: header + lenByte)
+                    }
+                }
+            default:
+                completion(.failed("unsupported address type 0x\(String(format: "%02x", header[3]))"))
+            }
+        }
+    }
+
+    // reads an http proxy's reply up to the end of its headers. returns the status
+    // code and whatever the server already sent after the headers, which belongs to
+    // the tunnel and has to reach the client first
+    private func readHTTPConnectResponse(_ connection: NWTCPConnection, buffer: Data = Data(), completion: @escaping (Int?, Data, String) -> Void) {
+        connection.readMinimumLength(1, maximumLength: 8192) { [weak self] data, error in
+            guard let self = self else { return }
+            if let error = error { completion(nil, Data(), error.localizedDescription); return }
+            var buffer = buffer
+            if let data = data { buffer.append(data) }
+
+            if let end = buffer.range(of: Data([0x0d, 0x0a, 0x0d, 0x0a])) {
+                let head = String(decoding: buffer[buffer.startIndex..<end.lowerBound], as: UTF8.self)
+                let statusLine = head.components(separatedBy: "\r\n").first ?? ""
+                let parts = statusLine.split(separator: " ", omittingEmptySubsequences: true)
+                guard parts.count >= 2, parts[0].hasPrefix("HTTP/1."), let status = Int(parts[1]) else {
+                    completion(nil, Data(), "invalid status line: \(statusLine.prefix(80))")
+                    return
+                }
+                completion(status, Data(buffer[end.upperBound...]), statusLine)
+            } else if buffer.count >= 16384 || data == nil || data!.isEmpty {
+                completion(nil, Data(), "response headers incomplete or too large")
+            } else {
+                self.readHTTPConnectResponse(connection, buffer: buffer, completion: completion)
+            }
+        }
+    }
+
+    // human readable name for a socks5 REP code, from RFC 1928
+    private func socksReplyReason(_ rep: UInt8) -> String {
+        switch rep {
+        case 0x01: return "general failure"
+        case 0x02: return "not allowed by ruleset"
+        case 0x03: return "network unreachable"
+        case 0x04: return "host unreachable"
+        case 0x05: return "connection refused"
+        case 0x06: return "TTL expired"
+        case 0x07: return "command not supported"
+        case 0x08: return "address type not supported"
+        default: return "unknown"
+        }
+    }
+
+    private func parseSOCKS5Address(from data: Data, offset: Int) -> (String, UInt16) {
+        guard data.count > offset else { return ("0.0.0.0", 0) }
+        let atyp = data[offset]
+
+        if atyp == 0x01 {
+            guard data.count >= offset + 7 else { return ("0.0.0.0", 0) }
+            let ip = "\(data[offset+1]).\(data[offset+2]).\(data[offset+3]).\(data[offset+4])"
+            let port = (UInt16(data[offset+5]) << 8) | UInt16(data[offset+6])
+            return (ip, port)
+        } else if atyp == 0x04 {
+            guard data.count >= offset + 19 else { return ("0.0.0.0", 0) }
+            var ipv6Parts: [String] = []
+            for i in 0..<8 {
+                let idx = offset + 1 + (i * 2)
+                let part = (UInt16(data[idx]) << 8) | UInt16(data[idx+1])
+                ipv6Parts.append(String(format: "%x", part))
+            }
+            let ip = ipv6Parts.joined(separator: ":")
+            let port = (UInt16(data[offset+17]) << 8) | UInt16(data[offset+18])
+            return (ip, port)
+        } else if atyp == 0x03 {
+            guard data.count >= offset + 2 else { return ("0.0.0.0", 0) }
+            let len = Int(data[offset+1])
+            guard data.count >= offset + 2 + len + 2 else { return ("0.0.0.0", 0) }
+            let domain = String(data: data[(offset+2)..<(offset+2+len)], encoding: .utf8) ?? "unknown"
+            let port = (UInt16(data[offset+2+len]) << 8) | UInt16(data[offset+2+len+1])
+            return (domain, port)
+        }
+
+        return ("0.0.0.0", 0)
+    }
+    
+    private func relayUDPThroughSOCKS5(clientFlow: NEAppProxyUDPFlow, relayHost: String, relayPort: UInt16, tcpConnection: NWTCPConnection, displayName: String) {
+        guard completeHandshake(tcpConnection) else { return }
+        let relayEndpoint = NWHostEndpoint(hostname: relayHost, port: String(relayPort))
+        let udpSession = self.createUDPSession(to: relayEndpoint, from: nil)
+
+        let association = UDPAssociation(clientFlow: clientFlow, controlConnection: tcpConnection, udpSession: udpSession, displayName: displayName)
+
+        udpLock.lock()
+        let existing = udpAssociations[clientFlow]
+        udpAssociations[clientFlow] = association
+        udpLock.unlock()
+        // if the app reused a flow, drop the stale association first
+        existing?.release()
+
+        readAndForwardClientUDP(association)
+        readAndForwardRelayUDP(association)
+        // note: we deliberately don't read the control connection to detect close.
+        // holding a strong ref keeps the associate alive, and reading it risks a
+        // spurious teardown that would EPIPE the app's udp socket.
+    }
+
+    // idempotent, cancels both channels and closes the flow exactly once
+    private func teardownUDP(_ flow: NEAppProxyUDPFlow) {
+        udpLock.lock()
+        guard let assoc = udpAssociations.removeValue(forKey: flow), !assoc.isTornDown else {
+            udpLock.unlock()
+            return
+        }
+        assoc.isTornDown = true
+        udpLock.unlock()
+
+        assoc.release()
+        flow.closeReadWithError(nil)
+        flow.closeWriteWithError(nil)
+    }
+
+    private func readAndForwardClientUDP(_ association: UDPAssociation) {
+        let clientFlow = association.clientFlow
+        clientFlow.readDatagrams { [weak self] datagrams, endpoints, error in
+            guard let self = self else { return }
+
+            if let error = error {
+                self.log("UDP read error: \(error.localizedDescription)", level: "ERROR")
+                self.teardownUDP(clientFlow)
+                return
+            }
+
+            // nil or empty datagrams with no error = flow closed for reading.
+            // re-arming on empty spins at 100% cpu because the read completes
+            // immediately forever once the flow is closed (issue #89 / pr #90)
+            guard let datagrams = datagrams, let endpoints = endpoints, !datagrams.isEmpty else {
+                self.teardownUDP(clientFlow)
+                return
+            }
+
+            association.touch()
+            var toSend: [Data] = []
+            toSend.reserveCapacity(datagrams.count)
+
+            for i in 0..<min(datagrams.count, endpoints.count) {
+                guard let nwHost = endpoints[i] as? NWHostEndpoint else { continue }
+                let destHost = nwHost.hostname
+                let destPort = UInt16(nwHost.port) ?? 0
+                guard destPort != 0 else { continue }
+
+                // log each distinct destination once, cap the set so it can't grow forever
+                if !association.loggedDestinations.contains(destHost) {
+                    if association.loggedDestinations.count < 64 {
+                        association.loggedDestinations.insert(destHost)
+                    }
+                    self.sendLogToApp(protocol: "UDP", process: association.displayName, destination: destHost, port: nwHost.port, proxy: "SOCKS5")
+                }
+
+                let key = UDPAssociation.HostPort(host: destHost, port: destPort)
+                var header = association.headerCache[key]
+                if header == nil, let built = self.socks5UDPHeader(destHost: destHost, destPort: destPort) {
+                    if association.headerCache.count < UDPAssociation.cacheLimit { association.headerCache[key] = built }
+                    header = built
+                }
+                // a udp payload can be up to ~65507 bytes, don't drop mtu-sized quic packets
+                if let header = header, datagrams[i].count <= 65507 {
+                    var packet = Data(capacity: header.count + datagrams[i].count)
+                    packet.append(header)
+                    packet.append(datagrams[i])
+                    toSend.append(packet)
+                }
+            }
+
+            if !toSend.isEmpty {
+                association.udpSession.writeMultipleDatagrams(toSend) { [weak self] error in
+                    if let error = error {
+                        self?.log("UDP write error: \(error.localizedDescription)", level: "ERROR")
+                    }
+                }
+            }
+
+            self.readAndForwardClientUDP(association)
+        }
+    }
+
+    private func readAndForwardRelayUDP(_ association: UDPAssociation) {
+        let clientFlow = association.clientFlow
+        association.udpSession.setReadHandler({ [weak self, weak association] datagrams, error in
+            guard let self = self, let association = association else { return }
+
+            if let error = error {
+                // stop reading the relay but don't close the app's flow, let it
+                // time out on its own instead of getting a hard EPIPE
+                self.log("UDP relay error: \(error.localizedDescription)", level: "ERROR")
+                return
+            }
+
+            guard let datagrams = datagrams, !datagrams.isEmpty else { return }
+            association.touch()
+
+            var payloads: [Data] = []
+            var endpoints: [NWEndpoint] = []
+            payloads.reserveCapacity(datagrams.count)
+            endpoints.reserveCapacity(datagrams.count)
+
+            for datagram in datagrams {
+                if let (payload, destHost, destPort) = self.decapsulateSOCKS5UDPWithEndpoint(datagram: datagram, association: association) {
+                    payloads.append(payload)
+                    endpoints.append(NWHostEndpoint(hostname: destHost, port: String(destPort)))
+                }
+            }
+
+            if !payloads.isEmpty {
+                clientFlow.writeDatagrams(payloads, sentBy: endpoints) { [weak self] error in
+                    if let error = error {
+                        self?.log("UDP response write error: \(error.localizedDescription)", level: "ERROR")
+                    }
+                }
+            }
+        }, maxDatagrams: 32)
+    }
+    
+    // the socks5 udp request header for one destination, the payload follows it
+    private func socks5UDPHeader(destHost: String, destPort: UInt16) -> Data? {
+        var header = Data()
+        header.append(contentsOf: [0, 0])
+        header.append(0x00)
+        
+        if let ipv4 = IPv4Address(destHost) {
+            header.append(0x01)
+            header.append(contentsOf: ipv4.rawValue)
+        } else if let ipv6 = IPv6Address(destHost) {
+            header.append(0x04)
+            header.append(contentsOf: ipv6.rawValue)
+        } else {
+            // length prefix must be the utf8 byte count, not the character count
+            let hostBytes = Array(destHost.utf8)
+            guard hostBytes.count <= 255 else {
+                self.log("Domain name too long: \(hostBytes.count) bytes", level: "ERROR")
+                return nil
+            }
+            header.append(0x03)
+            header.append(UInt8(hostBytes.count))
+            header.append(contentsOf: hostBytes)
+        }
+        
+        header.append(UInt8(destPort >> 8))
+        header.append(UInt8(destPort & 0xFF))
+        return header
+    }
+    
+    private func decapsulateSOCKS5UDPWithEndpoint(datagram: Data, association: UDPAssociation) -> (Data, String, UInt16)? {
+        guard datagram.count > 10 else { return nil }
+
+        // byte 2 is FRAG, we don't reassemble so drop any fragmented datagram
+        guard datagram[2] == 0x00 else { return nil }
+
+        let atyp = datagram[3]
+        var headerLen = 4
+        var destHost = ""
+        var destPort: UInt16 = 0
+
+        if atyp == 0x01 {
+            // ipv4 is 4 bytes + 2 port, already covered by count > 10. the dotted
+            // string is cached by the raw 6 bytes, a flow talks to few peers
+            let raw = (UInt64(datagram[4]) << 40) | (UInt64(datagram[5]) << 32) | (UInt64(datagram[6]) << 24)
+                | (UInt64(datagram[7]) << 16) | (UInt64(datagram[8]) << 8) | UInt64(datagram[9])
+            if let hit = association.endpointCache[raw] {
+                destHost = hit.host
+                destPort = hit.port
+            } else {
+                destHost = "\(datagram[4]).\(datagram[5]).\(datagram[6]).\(datagram[7])"
+                destPort = (UInt16(datagram[8]) << 8) | UInt16(datagram[9])
+                if association.endpointCache.count < UDPAssociation.cacheLimit {
+                    association.endpointCache[raw] = (destHost, destPort)
+                }
+            }
+            headerLen += 6
+        } else if atyp == 0x04 {
+            // ipv6 needs 16 bytes + 2 port
+            guard datagram.count >= 22 else { return nil }
+            var ipv6Parts: [String] = []
+            for i in 0..<8 {
+                let idx = 4 + (i * 2)
+                let part = (UInt16(datagram[idx]) << 8) | UInt16(datagram[idx+1])
+                ipv6Parts.append(String(format: "%x", part))
+            }
+            destHost = ipv6Parts.joined(separator: ":")
+            destPort = (UInt16(datagram[20]) << 8) | UInt16(datagram[21])
+            headerLen += 18
+        } else if atyp == 0x03 {
+            // byte 4 is the domain length, then the domain, then 2 port bytes
+            guard datagram.count >= 6 else { return nil }
+            let domainLen = Int(datagram[4])
+            guard datagram.count >= 5 + domainLen + 2 else { return nil }
+            destHost = String(data: datagram[5..<(5+domainLen)], encoding: .utf8) ?? "unknown"
+            destPort = (UInt16(datagram[5+domainLen]) << 8) | UInt16(datagram[5+domainLen+1])
+            headerLen += 1 + domainLen + 2
+        } else {
+            return nil
+        }
+
+        guard datagram.count > headerLen else { return nil }
+
+        let payload = datagram[headerLen...]
+        return (Data(payload), destHost, destPort)
+    }
+    
+    // how long a DNS answer stays good enough to name a destination for the proxy
+    private static let dnsNameMaxAge: TimeInterval = 300
+
+    private func proxyTCPFlow(_ flow: NEAppProxyTCPFlow, destination originalDestination: String, port: UInt16, config: StoredProxyConfig) {
+        // "let proxy resolve DNS", per proxy like the windows app: when the app
+        // resolved this address through our DNS proxy, ask the proxy for the name
+        // (socks5 domain address / CONNECT host:port) and fall back to the ip
+        let route = config.route
+        var destination = originalDestination
+        // the last proxy is the one that connects to the destination, so its setting decides
+        if route[route.count - 1].sendDomain,
+           IPv4Address(originalDestination) != nil || IPv6Address(originalDestination) != nil,
+           let name = DNSMapStore.shared.latestDomain(forIP: originalDestination, maxAge: AppProxyProvider.dnsNameMaxAge) {
+            destination = name
+        }
+        let proxyEndpoint = NWHostEndpoint(hostname: route[0].host, port: String(route[0].port))
+        let proxyConnection = createTCPConnection(to: proxyEndpoint, enableTLS: false, tlsParameters: nil, delegate: nil)
+        armHandshakeTimeout(flow: flow, connection: proxyConnection)
+        openHop(0, of: route, clientFlow: flow, proxyConnection: proxyConnection, destination: destination, port: port)
+    }
+
+    // Asks hop `index` to open a tunnel to the next hop, or, for the last hop, to the destination. Every hop
+    // runs over the tunnel the one before it opened, so one connection carries the whole chain and the
+    // destination is only ever named to the last proxy. One proxy is a chain of one hop.
+    private func openHop(_ index: Int, of route: [StoredProxyConfig], clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, destination: String, port: UInt16) {
+        let hop = route[index]
+        let isLast = index == route.count - 1
+        let target = isLast ? destination : route[index + 1].host
+        let targetPort = isLast ? port : UInt16(clamping: route[index + 1].port)
+        let onTunnel: (Data?) -> Void = { [weak self] leftover in
+            guard let self = self else { return }
+            if isLast {
+                self.relayData(clientFlow: clientFlow, proxyConnection: proxyConnection, initialData: leftover)
+            } else if leftover?.isEmpty ?? true {
+                self.openHop(index + 1, of: route, clientFlow: clientFlow, proxyConnection: proxyConnection, destination: destination, port: port)
+            } else {
+                // a proxy that talks before it is asked is not one to put the next hop's login through
+                self.log("a proxy in the chain sent data before the next hop was asked", level: "ERROR")
+                self.closeRelay(clientFlow, proxyConnection, error: FlowFailure.refused)
+            }
+        }
+
+        switch hop.type.lowercased() {
+        case "socks5":
+            handleSOCKS5Proxy(clientFlow: clientFlow, proxyConnection: proxyConnection, destination: target, port: targetPort, username: hop.username, password: hop.password, onTunnel: onTunnel)
+        case "http":
+            handleHTTPProxy(clientFlow: clientFlow, proxyConnection: proxyConnection, destination: target, port: targetPort, username: hop.username, password: hop.password, onTunnel: onTunnel)
+        default:
+            log("unsupported proxy type: \(hop.type)", level: "ERROR")
+            closeRelay(clientFlow, proxyConnection, error: FlowFailure.refused)
+        }
+    }
+    
+    private func handleSOCKS5Proxy(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, destination: String, port: UInt16, username: String?, password: String?, onTunnel: @escaping (Data?) -> Void) {
+        var greeting: [UInt8]
+        if username != nil && password != nil {
+            greeting = [0x05, 0x02, 0x00, 0x02]
+        } else {
+            greeting = [0x05, 0x01, 0x00]
+        }
+        
+        let greetingData = Data(greeting)
+        proxyConnection.write(greetingData) { [weak self] error in
+            if let error = error {
+                self?.log("SOCKS5 greeting write failed: \(error.localizedDescription)", level: "ERROR")
+                clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
+                proxyConnection.cancel()
+                return
+            }
+            
+            proxyConnection.readMinimumLength(2, maximumLength: 2) { [weak self] data, error in
+                guard let self = self else { return }
+                
+                if let error = error {
+                    self.log("SOCKS5 greeting response failed: \(error.localizedDescription)", level: "ERROR")
+                    clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                    clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
+                    proxyConnection.cancel()
+                    return
+                }
+                
+                guard let data = data, data.count == 2 else {
+                    self.log("SOCKS5 invalid greeting response", level: "ERROR")
+                    clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                    clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
+                    proxyConnection.cancel()
+                    return
+                }
+                
+                let version = data[0]
+                let method = data[1]
+                
+                if version != 0x05 {
+                    self.log("SOCKS5 invalid version: \(version)", level: "ERROR")
+                    clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                    clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
+                    proxyConnection.cancel()
+                    return
+                }
+                
+                if method == 0x00 {
+                    self.sendSOCKS5ConnectRequest(clientFlow: clientFlow, proxyConnection: proxyConnection, destination: destination, port: port, onTunnel: onTunnel)
+                } else if method == 0x02 {
+                    self.sendSOCKS5Auth(clientFlow: clientFlow, proxyConnection: proxyConnection, destination: destination, port: port, username: username ?? "", password: password ?? "", onTunnel: onTunnel)
+                } else {
+                    self.log("SOCKS5 no acceptable auth method: \(method)", level: "ERROR")
+                    clientFlow.closeReadWithError(FlowFailure.refused)
+                    clientFlow.closeWriteWithError(FlowFailure.refused)
+                    proxyConnection.cancel()
+                }
+            }
+        }
+    }
+    
+    private func sendSOCKS5Auth(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, destination: String, port: UInt16, username: String, password: String, onTunnel: @escaping (Data?) -> Void) {
+        let user = Array(username.utf8), pass = Array(password.utf8)
+        guard user.count <= 255, pass.count <= 255 else {
+            log("SOCKS5 credentials too long", level: "ERROR")
+            closeRelay(clientFlow, proxyConnection, error: FlowFailure.refused)
+            return
+        }
+        var authData = Data()
+        authData.append(0x01)
+        authData.append(UInt8(user.count))
+        authData.append(contentsOf: user)
+        authData.append(UInt8(pass.count))
+        authData.append(contentsOf: pass)
+        
+        proxyConnection.write(authData) { [weak self] error in
+            if let error = error {
+                self?.log("SOCKS5 auth write failed: \(error.localizedDescription)", level: "ERROR")
+                clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
+                proxyConnection.cancel()
+                return
+            }
+            
+            proxyConnection.readMinimumLength(2, maximumLength: 2) { [weak self] data, error in
+                guard let self = self else { return }
+                
+                if let error = error {
+                    self.log("SOCKS5 auth response failed: \(error.localizedDescription)", level: "ERROR")
+                    clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                    clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
+                    proxyConnection.cancel()
+                    return
+                }
+                
+                guard let data = data, data.count == 2, data[1] == 0x00 else {
+                    self.log("SOCKS5 auth failed", level: "ERROR")
+                    clientFlow.closeReadWithError(FlowFailure.refused)
+                    clientFlow.closeWriteWithError(FlowFailure.refused)
+                    proxyConnection.cancel()
+                    return
+                }
+                
+                self.sendSOCKS5ConnectRequest(clientFlow: clientFlow, proxyConnection: proxyConnection, destination: destination, port: port, onTunnel: onTunnel)
+            }
+        }
+    }
+    
+    private func sendSOCKS5ConnectRequest(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, destination: String, port: UInt16, onTunnel: @escaping (Data?) -> Void) {
+        var request = Data()
+        request.append(0x05)
+        request.append(0x01)
+        request.append(0x00)
+        
+        if let ipAddr = IPv4Address(destination) {
+            request.append(0x01)
+            request.append(contentsOf: ipAddr.rawValue)
+        } else if let ipAddr = IPv6Address(destination) {
+            request.append(0x04)
+            request.append(contentsOf: ipAddr.rawValue)
+        } else {
+            let hostBytes = Array(destination.utf8)
+            guard hostBytes.count <= 255 else {
+                log("SOCKS5 destination name too long", level: "ERROR")
+                closeRelay(clientFlow, proxyConnection, error: FlowFailure.refused)
+                return
+            }
+            request.append(0x03)
+            request.append(UInt8(hostBytes.count))
+            request.append(contentsOf: hostBytes)
+        }
+        
+        request.append(UInt8(port >> 8))
+        request.append(UInt8(port & 0xFF))
+        
+        proxyConnection.write(request) { [weak self] error in
+            if let error = error {
+                self?.log("SOCKS5 connect write failed: \(error.localizedDescription)", level: "ERROR")
+                clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
+                proxyConnection.cancel()
+                return
+            }
+            
+            self?.readSOCKS5Reply(proxyConnection) { [weak self] reply in
+                guard let self = self else { return }
+                switch reply {
+                case .success:
+                    onTunnel(nil)
+                case .rejected(let rep):
+                    self.log("SOCKS5 connect rejected, REP=0x\(String(format: "%02x", rep)) (\(self.socksReplyReason(rep)))", level: "ERROR")
+                    self.closeRelay(clientFlow, proxyConnection, error: FlowFailure.socks(rep))
+                case .failed(let reason):
+                    self.log("SOCKS5 connect failed: \(reason)", level: "ERROR")
+                    self.closeRelay(clientFlow, proxyConnection, error: FlowFailure.proxyUnreachable)
+                }
+            }
+        }
+    }
+    
+    private func handleHTTPProxy(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, destination: String, port: UInt16, username: String?, password: String?, onTunnel: @escaping (Data?) -> Void) {
+        // ipv6 literals must be bracketed in the request line and Host header
+        let host = IPv6Address(destination) != nil ? "[\(destination)]" : destination
+        var request = "CONNECT \(host):\(port) HTTP/1.1\r\n"
+        request += "Host: \(host):\(port)\r\n"
+        
+        if let username = username, let password = password {
+            let credentials = "\(username):\(password)"
+            if let credData = credentials.data(using: .utf8) {
+                let base64Creds = credData.base64EncodedString()
+                request += "Proxy-Authorization: Basic \(base64Creds)\r\n"
+            }
+        }
+        
+        request += "\r\n"
+        
+        guard let requestData = request.data(using: .utf8) else {
+            log("HTTP CONNECT request encoding failed", level: "ERROR")
+            clientFlow.closeReadWithError(FlowFailure.refused)
+            clientFlow.closeWriteWithError(FlowFailure.refused)
+            proxyConnection.cancel()
+            return
+        }
+        
+        proxyConnection.write(requestData) { [weak self] error in
+            if let error = error {
+                self?.log("HTTP CONNECT write failed: \(error.localizedDescription)", level: "ERROR")
+                clientFlow.closeReadWithError(FlowFailure.proxyUnreachable)
+                clientFlow.closeWriteWithError(FlowFailure.proxyUnreachable)
+                proxyConnection.cancel()
+                return
+            }
+            
+            self?.readHTTPConnectResponse(proxyConnection) { [weak self] status, leftover, detail in
+                guard let self = self else { return }
+                // any 2xx opens the tunnel, a "200" somewhere else in the reply
+                // (407 with Content-Length: 200) used to count as success
+                if let status = status, (200...299).contains(status) {
+                    onTunnel(leftover)
+                } else {
+                    self.log("HTTP CONNECT failed: \(detail)", level: "ERROR")
+                    self.closeRelay(clientFlow, proxyConnection, error: FlowFailure.http(status))
+                }
+            }
+        }
+    }
+    
+    private func relayData(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection, initialData: Data? = nil) {
+        guard completeHandshake(proxyConnection) else { return }
+        clientFlow.open(withLocalEndpoint: nil) { [weak self] error in
+            if let error = error {
+                self?.log("Failed to open client flow: \(error.localizedDescription)", level: "ERROR")
+                self?.closeRelay(clientFlow, proxyConnection, error: error)
+                return
+            }
+            
+            self?.relayClientToProxy(clientFlow: clientFlow, proxyConnection: proxyConnection)
+            // bytes the proxy sent right behind its reply are the start of the
+            // server's data, deliver them before the normal relay takes over
+            if let initial = initialData, !initial.isEmpty {
+                clientFlow.write(initial) { [weak self] error in
+                    if let error = error {
+                        self?.log("Client write error: \(error.localizedDescription)", level: "ERROR")
+                        self?.closeRelay(clientFlow, proxyConnection, error: error)
+                        return
+                    }
+                    self?.relayProxyToClient(clientFlow: clientFlow, proxyConnection: proxyConnection)
+                }
+            } else {
+                self?.relayProxyToClient(clientFlow: clientFlow, proxyConnection: proxyConnection)
+            }
+        }
+    }
+    
+    private func relayClientToProxy(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection) {
+        clientFlow.readData { [weak self] data, error in
+            if let error = error {
+                // ignore expected errors
+                let code = (error as NSError).code
+                if code != 57 && code != 54 && code != 89 {
+                    self?.log("Client read error: \(error.localizedDescription)", level: "ERROR")
+                }
+                self?.closeRelay(clientFlow, proxyConnection)
+                return
+            }
+            
+            guard let data = data, !data.isEmpty else {
+                // the client finished sending (FIN). macOS closes the flow in
+                // both directions at that point (the system log shows "Closing
+                // writes" right after the EOF), so a reply can't be delivered
+                // to a client that half-closes. send a FIN upstream so the request
+                // is flushed cleanly, then tear down after a short grace instead
+                // of cancelling mid-flush.
+                proxyConnection.writeClose()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + AppProxyProvider.halfCloseTimeout) { [weak self] in
+                    self?.closeRelay(clientFlow, proxyConnection)
+                }
+                return
+            }
+
+            proxyConnection.write(data) { error in
+                if let error = error {
+                    self?.log("Proxy write error: \(error.localizedDescription)", level: "ERROR")
+                    self?.closeRelay(clientFlow, proxyConnection, error: error)
+                } else {
+                    self?.relayClientToProxy(clientFlow: clientFlow, proxyConnection: proxyConnection)
+                }
+            }
+        }
+    }
+    
+    private func relayProxyToClient(clientFlow: NEAppProxyTCPFlow, proxyConnection: NWTCPConnection) {
+        proxyConnection.readMinimumLength(1, maximumLength: 65536) { [weak self] data, error in
+            if let error = error {
+                let code = (error as NSError).code
+                if code != 57 && code != 54 && code != 89 {
+                    self?.log("Proxy read error: \(error.localizedDescription)", level: "ERROR")
+                }
+                self?.closeRelay(clientFlow, proxyConnection)
+                return
+            }
+            
+            guard let data = data, !data.isEmpty else {
+                self?.closeRelay(clientFlow, proxyConnection)
+                return
+            }
+            
+            clientFlow.write(data) { error in
+                if let error = error {
+                    self?.log("Client write error: \(error.localizedDescription)", level: "ERROR")
+                    self?.closeRelay(clientFlow, proxyConnection, error: error)
+                } else {
+                    self?.relayProxyToClient(clientFlow: clientFlow, proxyConnection: proxyConnection)
+                }
+            }
+        }
+    }
+    
+    static func selectRule(_ currentRules: [CompiledRule], bundleId: String, processName: String?,
+                           executablePath: String? = nil, destination: String, port: UInt16,
+                           connectionProtocol: RuleProtocol, checkIpPort: Bool, domains: [String]) -> ProxyRule? {
+        RuleEvaluator.selectRule(currentRules, bundleId: bundleId, processName: processName,
+                                 executablePath: executablePath, destination: destination, port: port,
+                                 connectionProtocol: connectionProtocol, checkIpPort: checkIpPort, domains: domains)
+    }
+    
+    // the proxy label is only built when the log is on
+    private func sendLogToApp(protocol: String, process: String, destination: String, port: String, proxy: @autoclosure () -> String) {
+        guard trafficLoggingEnabled else { return }
+        appendLog(.connection(proto: `protocol`, process: process, destination: destination, port: port, proxy: proxy()))
+    }
+}

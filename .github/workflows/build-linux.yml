@@ -1,0 +1,336 @@
+name: Build Linux
+
+# The same checks on x64 and on a native arm64 (aarch64) runner: unit tests, the official build.sh, the binary audit, the
+# command line program, the library and the GUI, the installer logic and the end-to-end suite against the real kernel
+# datapath. There is no arm64 machine to test on by hand, so this is where arm64 is proven.
+
+permissions:
+  contents: read
+
+# runs only when something in Linux/ (or this workflow) changes
+on:
+  push:
+    branches: [ main, master, dev ]
+    paths:
+      - 'Linux/**'
+      - 'ui/**'
+      - 'desktop-tauri/**'
+      - 'tests/**'
+      - '!Linux/**.md'
+      - '!ui/**.md'
+      - '.github/workflows/build-linux.yml'
+  pull_request:
+    branches: [ main, master, dev ]
+    paths:
+      - 'Linux/**'
+      - 'ui/**'
+      - 'desktop-tauri/**'
+      - 'tests/**'
+      - '!Linux/**.md'
+      - '!ui/**.md'
+      - '.github/workflows/build-linux.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false      # one architecture failing must not hide the result of the other
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+            uname: x86_64
+            readelf_machine: 'Advanced Micro Devices X86-64'
+            file_arch: 'x86-64'
+            clang_targets: 'bpf|x86'
+            artifact: ProxyVane-Linux-Build
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            uname: aarch64
+            readelf_machine: 'AArch64'
+            file_arch: 'ARM aarch64'
+            clang_targets: 'bpf|aarch64'
+            artifact: ProxyVane-Linux-arm64-Build
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+    - name: Confirm the architecture of this runner
+      run: |
+        uname -a
+        [ "$(uname -m)" = "${{ matrix.uname }}" ] || { echo "✗ expected ${{ matrix.uname }}, this is $(uname -m)"; exit 1; }
+        echo "✓ ${{ matrix.uname }}"
+        echo "kernel: $(uname -r)"
+        ls -l /sys/kernel/btf/vmlinux 2>&1 || true
+        mount | grep "type cgroup2" || true
+        gcc -dumpmachine
+      shell: bash
+
+    - name: Install build dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          build-essential \
+          gcc \
+          make \
+          bzip2 \
+          clang \
+          linux-tools-common \
+          linux-tools-generic \
+          libbpf-dev \
+          libgtk-3-dev \
+          libwebkit2gtk-4.1-dev \
+          libayatana-appindicator3-dev \
+          librsvg2-dev \
+          pkg-config
+      shell: bash
+
+    - name: Set up Rust toolchain (for unified Tauri v2 desktop GUI)
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Locate bpftool
+      # the runner image's kernel tools can lack the bpftool binary; the script looks everywhere, installs the package
+      # for the running kernel if needed, and prints what is on the machine when it fails (Linux/ci/find-bpftool.sh)
+      run: bash Linux/ci/find-bpftool.sh
+      shell: bash
+
+    - name: Verify dependencies
+      run: |
+        echo "=== Checking GCC ==="
+        gcc --version
+        echo ""
+        echo "=== Checking Make ==="
+        make --version
+        echo ""
+        echo "=== Checking pkg-config ==="
+        pkg-config --version
+        echo ""
+        echo "=== Checking GTK3 ==="
+        pkg-config --modversion gtk+-3.0
+        echo ""
+        echo "=== Checking clang (eBPF compiler) ==="
+        clang --version | head -1
+        echo ""
+        echo "=== Checking bpftool (skeleton generator) ==="
+        "$BPFTOOL" version | head -1
+        echo ""
+        echo "=== Checking libbpf ==="
+        pkg-config --modversion libbpf
+        echo ""
+        echo "=== clang can target bpf and this machine ==="
+        clang --print-targets | grep -E "${{ matrix.clang_targets }}"
+      shell: bash
+
+    - name: Unit tests (rule engine, DNS parser, relay, profiles, installer logic)
+      timeout-minutes: 20
+      run: |
+        Linux/profile/tests/run_tests.sh
+        Linux/tests/deploy_select_test.sh
+        Linux/tests/setup_arch_test.sh
+        cd Linux/src
+        make test-rules BUILD_DIR="$RUNNER_TEMP/pb-tests"
+        make test-profile-replace BUILD_DIR="$RUNNER_TEMP/pb-tests" BPFTOOL="$BPFTOOL"
+        cd tests
+        TMPDIR="$RUNNER_TEMP" ./run_relay_test.sh plain
+      shell: bash
+
+    - name: Run Rust desktop library tests (cargo test)
+      run: cargo test --manifest-path desktop-tauri/Cargo.toml --lib
+      shell: bash
+
+    - name: Build project
+      run: |
+        cd Linux
+        chmod +x build.sh
+        WERROR=1 ./build.sh
+      shell: bash
+
+    - name: Verify build output
+      run: |
+        echo "=== Build Output ==="
+        ls -lh Linux/output/
+        echo ""
+        if [ -f "Linux/output/libproxyvane.so" ]; then
+          echo "✓ Library built successfully"
+          file Linux/output/libproxyvane.so
+        else
+          echo "✗ Library build failed"
+          exit 1
+        fi
+        echo ""
+        if [ -f "Linux/output/proxyvane" ]; then
+          echo "✓ CLI built successfully"
+          file Linux/output/proxyvane
+        else
+          echo "✗ CLI build failed"
+          exit 1
+        fi
+        echo ""
+        if [ -f "Linux/output/ProxyVaneGUI" ]; then
+          echo "✓ GUI built successfully"
+          file Linux/output/ProxyVaneGUI
+        else
+          echo "✗ GUI build failed (GTK3 is installed on this runner)"
+          exit 1
+        fi
+        for notice in LICENSE THIRD_PARTY_NOTICES.md; do
+          if [ -f "Linux/output/$notice" ]; then
+            echo "✓ $notice bundled"
+          else
+            echo "✗ $notice missing from Linux/output"
+            exit 1
+          fi
+        done
+      shell: bash
+
+    - name: Verify the binaries are built for this architecture
+      run: |
+        for f in libproxyvane.so proxyvane ProxyVaneGUI; do
+          readelf -h "Linux/output/$f" | grep -q "Machine:.*${{ matrix.readelf_machine }}" || { echo "✗ $f is not a ${{ matrix.readelf_machine }} binary"; exit 1; }
+          echo "✓ $f is ${{ matrix.readelf_machine }}"
+        done
+        readelf -n Linux/output/proxyvane | grep -i -E "BTI|PAC" || echo "(no BTI/PAC marking)"
+      shell: bash
+
+    - name: Smoke test the built binaries
+      run: |
+        cd Linux/output
+        # capture output first: `cmd | grep -q` can fail under pipefail when grep exits early (SIGPIPE)
+        help_out="$(LD_LIBRARY_PATH="$PWD" ./proxyvane --help)"
+        grep -q -- "--profile" <<<"$help_out" && echo "✓ CLI runs and shows its help"
+        grep -q "0\." <<<"$(LD_LIBRARY_PATH="$PWD" ./proxyvane --version 2>&1 || true)" && echo "✓ CLI reports a version" || true
+        cli_deps="$(LD_LIBRARY_PATH="$PWD" ldd ./proxyvane)"
+        grep -q libproxyvane <<<"$cli_deps" && echo "✓ CLI links libproxyvane.so"
+        # Verify the unified Tauri v2 GUI executable links WebKit2GTK 4.1 (talks to daemon via Unix socket IPC)
+        test -x ./ProxyVaneGUI && echo "✓ GUI is executable"
+        ldd ./ProxyVaneGUI | grep -q "libwebkit2gtk-4.1" && echo "✓ GUI links libwebkit2gtk-4.1"
+        # the library must export the public API
+        exports="$(nm -D libproxyvane.so)"
+        for sym in ProxyVane_Start ProxyVane_Stop ProxyVane_AddRule ProxyVane_AddProxy ProxyVane_ValidateRule; do
+          grep -q " T $sym" <<<"$exports" || { echo "✗ missing export $sym"; exit 1; }
+        done
+        echo "✓ public API exported"
+        # no iptables/NFQUEUE dependency may come back
+        lib_deps="$(ldd libproxyvane.so)"
+        if grep -qi netfilter <<<"$lib_deps"; then echo "✗ libnetfilter dependency is back"; exit 1; fi
+        echo "✓ no libnetfilter dependency"
+      shell: bash
+
+    - name: Portability - run the binaries on older distributions (issue 146)
+      # BIND_NOW makes the loader resolve every glibc symbol at start-up, so a clean --help run in these images proves the
+      # CLI and library do not need a newer glibc than Ubuntu 22.04 / Debian 12 / RHEL 9 era systems provide.
+      # The Rust Tauri v2 GUI requires WebKit2GTK 4.1 (Ubuntu 24.04 era), verified in its own ubuntu:24.04 container.
+      run: |
+        set -e
+        out="$PWD/Linux/output"
+        run_cli_in() { # image
+          echo "::group::$1 (CLI & library)"
+          docker run --rm -v "$out:/out:ro" "$1" sh -c "
+            LD_LIBRARY_PATH=/out /out/proxyvane --help | grep -q -- '--profile' && echo 'CLI starts with nothing installed' &&
+            missing=\$(LD_LIBRARY_PATH=/out ldd /out/proxyvane /out/libproxyvane.so 2>&1 | grep 'not found' || true) &&
+            if [ -n \"\$missing\" ]; then echo \"missing: \$missing\"; exit 1; fi && echo 'CLI and library: all libraries resolve'"
+          echo "::endgroup::"
+        }
+        run_cli_in ubuntu:22.04
+        run_cli_in debian:12
+        run_cli_in fedora:40
+        echo "::group::ubuntu:24.04 (Tauri v2 GUI)"
+        docker run --rm -v "$out:/out:ro" ubuntu:24.04 sh -c "
+          apt-get update >/dev/null 2>&1 &&
+          DEBIAN_FRONTEND=noninteractive apt-get install -y libgtk-3-0t64 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 >/dev/null 2>&1 &&
+          missing=\$(ldd /out/ProxyVaneGUI 2>&1 | grep 'not found' || true) &&
+          if [ -n \"\$missing\" ]; then echo \"missing: \$missing\"; exit 1; fi && echo 'GUI: all libraries resolve with WebKit2GTK 4.1'"
+        echo "::endgroup::"
+      shell: bash
+
+    - name: Release archive installs with the official setup.sh (files, not the service)
+      run: |
+        set -e
+        ARCHIVE="$RUNNER_TEMP/ProxyVane-Linux-${{ matrix.arch }}-vtest.tar.gz"
+        tar -czf "$ARCHIVE" -C Linux/output .
+        mkdir "$RUNNER_TEMP/unpacked"
+        tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP/unpacked"
+        ls "$RUNNER_TEMP/unpacked"
+        # setup.sh must accept this archive on this machine (the architecture check) and install the programs
+        sudo env PB_NO_GROUP_USER=1 bash "$RUNNER_TEMP/unpacked/setup.sh"
+        command -v proxyvane && command -v ProxyVaneGUI
+        file "$(command -v proxyvane)" | grep -q "${{ matrix.file_arch }}" && echo "✓ installed proxyvane is ${{ matrix.arch }}"
+        proxyvane --help | grep -q -- "--profile" && echo "✓ installed CLI runs"
+        systemctl is-enabled proxyvane || true
+        systemctl is-active proxyvane || true
+        sudo journalctl -u proxyvane --no-pager -n 20 || true
+      shell: bash
+      continue-on-error: true
+
+    - name: Verify the build left the source tree clean
+      run: |
+        # build.sh compiles C in a temp dir and Cargo writes into desktop-tauri/target & Cargo.lock
+        status="$(git status --porcelain --ignored)"
+        dirty="$(grep -E '^(\?\?|!!)' <<<"$status" | grep -vE '(Linux/output|desktop-tauri/target|desktop-tauri/Cargo\.lock|desktop-tauri/gen)' || true)"
+        if [ -n "$dirty" ]; then
+          echo "✗ build left unexpected files:"
+          echo "$dirty"
+          exit 1
+        fi
+        echo "✓ source tree clean (only Linux/output/ and desktop-tauri build artifacts were written)"
+      shell: bash
+
+    - name: End-to-end tests with the real kernel datapath (best effort)
+      # Needs root, cgroup v2 and a BTF kernel. GitHub-hosted runners usually have them, but this is not guaranteed,
+      # so a failure here is reported in the job summary without failing the build.
+      continue-on-error: true
+      timeout-minutes: 30
+      run: |
+        sudo apt-get install -y dnsutils libgtk-3-bin btrfs-progs >/dev/null
+        sudo systemctl stop proxyvane 2>/dev/null || true   # the install step above left a service running
+        sudo systemctl disable proxyvane 2>/dev/null || true
+        uname -r
+        { ls /sys/kernel/btf/vmlinux && mount | grep -q "type cgroup2"; } || { echo "kernel lacks BTF or cgroup2: skipping"; echo "### ${{ matrix.arch }} end-to-end: skipped (no BTF or cgroup v2)" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+        fail=0; passed=""; failed=""
+        for t in e2e e2e_rules e2e_domains e2e_security e2e_profile e2e_parity e2e_cli e2e_faults e2e_udp e2e_rules_diff e2e_logging e2e_exempt e2e_lifecycle api_live e2e_btrfs e2e_daemon e2e_service; do
+          echo "::group::$t"
+          if sudo env PB_DIR="$PWD/Linux/output" BPFTOOL="$BPFTOOL" bash "Linux/tests/$t.sh"; then passed="$passed $t"; else failed="$failed $t"; fail=1; fi
+          echo "::endgroup::"
+        done
+        echo "::group::e2e_checker"
+        if env PB_DIR="$PWD/Linux/output" bash Linux/tests/e2e_checker.sh; then passed="$passed e2e_checker"; else failed="$failed e2e_checker"; fail=1; fi
+        echo "::endgroup::"
+        { echo "### ${{ matrix.arch }} end-to-end"; echo "passed:$passed"; echo ""; echo "failed:${failed:- none}"; } >> "$GITHUB_STEP_SUMMARY"
+        exit $fail
+      shell: bash
+
+    - name: Coverage report
+      # Measures the whole suite; reported, never gating the build.
+      continue-on-error: true
+      timeout-minutes: 40
+      run: |
+        sudo env BPFTOOL="$BPFTOOL" COV_DIR="$RUNNER_TEMP/pb-coverage" bash Linux/tests/coverage.sh
+      shell: bash
+
+    - name: Upload artifacts
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: ${{ matrix.artifact }}-${{ github.sha }}
+        path: Linux/output/
+        retention-days: 30
+
+    - name: Display build summary
+      run: |
+        echo ""
+        echo "========================================="
+        echo "Build Complete!"
+        echo "========================================="
+        cd Linux/output
+        for file in *; do
+          size=$(du -h "$file" | cut -f1)
+          echo "  $file - $size"
+        done
+        echo "========================================="
+      shell: bash

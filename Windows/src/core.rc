@@ -1,0 +1,4 @@
+#define PB_FILE_DESC "ProxyVane core engine"
+#define PB_ORIG_NAME "ProxyVaneCore.dll"
+#define PB_FTYPE     VFT_DLL
+#include "../res/pbver.inc"

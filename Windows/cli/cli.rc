@@ -1,0 +1,4 @@
+#define PB_FILE_DESC "ProxyVane command-line client"
+#define PB_ORIG_NAME "proxyvane-cli.exe"
+#define PB_FTYPE     VFT_APP
+#include "../res/pbver.inc"

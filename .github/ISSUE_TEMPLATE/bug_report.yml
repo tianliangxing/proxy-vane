@@ -1,0 +1,159 @@
+name: Bug Report
+description: Report a bug in ProxyVane
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug in ProxyVane.
+
+        Please include your rules, proxy server setup, environment, and reproduction steps so the issue can be investigated and reproduced reliably.
+
+        Before submitting, review the [README](https://github.com/ShuangxingTian/proxy-vane#readme) and the platform guide for your OS.
+
+        > **Remove passwords, tokens, private hostnames, and other sensitive data** from everything you paste.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      description: Which platform are you using?
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: ProxyVane Version
+      description: What version of ProxyVane are you running? (About dialog or `proxyvane --version`)
+      placeholder: e.g., 0.1.0
+    validations:
+      required: true
+
+  - type: input
+    id: os-version
+    attributes:
+      label: OS and Version
+      description: What operating system and version are you using?
+      placeholder: e.g., Windows 11 23H2, macOS 15.1 Sequoia, Ubuntu 24.04
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: documentation
+    attributes:
+      label: Documentation
+      description: |
+        Platform guides:
+        - [Overview](https://github.com/ShuangxingTian/proxy-vane#readme)
+        - [Windows](https://github.com/ShuangxingTian/proxy-vane/blob/master/Windows/README.md)
+        - [macOS](https://github.com/ShuangxingTian/proxy-vane/blob/master/MacOS/README.md)
+        - [Linux](https://github.com/ShuangxingTian/proxy-vane/blob/master/Linux/README.md)
+      options:
+        - label: I have checked the platform documentation for my OS
+          required: true
+        - label: I have searched existing issues and did not find a duplicate report
+          required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the Bug
+      description: |
+        Describe what you **expected** and what **actually happened**, including any exact error message.
+      placeholder: |
+        Expected behavior: ...
+        Actual behavior: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: |
+        Exact steps from a fresh start of ProxyVane, including the target application and actions taken.
+      placeholder: |
+        1. Add proxy server '...'
+        2. Create rule '...'
+        3. Launch application '...' and perform '...'
+        4. Observe '...'
+    validations:
+      required: true
+
+  - type: textarea
+    id: rules
+    attributes:
+      label: Your Rules
+      description: |
+        List all relevant rules in order (Applications, Target Hosts, Target Ports, Protocol, Action, Proxy/Chain, Localhost toggle).
+      placeholder: |
+        Rule 1:
+          Applications: curl
+          Target Hosts: *
+          Target Ports: *
+          Protocol: TCP
+          Action: Proxy -> "Local SOCKS5"
+          Include localhost: off
+    validations:
+      required: true
+
+  - type: textarea
+    id: proxy
+    attributes:
+      label: Your Proxy Server
+      description: |
+        Protocol (SOCKS5 or HTTP CONNECT), local vs remote, authentication, proxy software/version, UDP ASSOCIATE support (if relevant), and Proxy Test result.
+      placeholder: |
+        Type: SOCKS5
+        Location: localhost 127.0.0.1:1080
+        Authentication: none
+        Software: ...
+        Proxy Test result: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: setup
+    attributes:
+      label: Your Setup
+      description: |
+        Relevant environment details: VPNs, firewalls, antivirus/EDR, other proxy tools, browser DoH, corporate network, VM, etc. Write "none" if none apply.
+      placeholder: |
+        VPN: none
+        Security software: default OS firewall
+        Other proxy tools: none
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs and Screenshots
+      description: |
+        Relevant lines from the Connections / Activity Log tabs or CLI output (wrap logs in fenced code blocks).
+      placeholder: Paste redacted logs here
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: understanding
+    attributes:
+      label: Before You Submit
+      options:
+        - label: I have included my rules, proxy server, and setup details, and removed any passwords or private credentials.
+          required: true
+
+  - type: textarea
+    id: additional-context
+    attributes:
+      label: Additional Context
+      description: Any extra details (e.g., a redacted `.proxyvane.json` export or when the issue started).
+      placeholder: Add any other information here
+    validations:
+      required: false

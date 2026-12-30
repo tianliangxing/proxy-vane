@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://github.com/ShuangxingTian/proxy-vane#readme
+    about: Check the README and platform guides before creating an issue

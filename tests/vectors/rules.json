@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "priorityCases": [
+    {
+      "id": "pure_wildcard_before_port",
+      "rules": [
+        {"hosts": "*", "ports": "*", "proto": "BOTH", "action": "BLOCK", "enabled": true},
+        {"hosts": "*", "ports": "443", "proto": "TCP", "action": "DIRECT", "enabled": true}
+      ],
+      "sample": {"ip": "192.0.2.10", "domains": [], "port": 443, "proto": "TCP"},
+      "expectIndex": {"windows": 1, "macos": 1, "linux": 0, "android": 0, "ios": 0}
+    },
+    {
+      "id": "filtered_wildcard_keeps_position",
+      "rules": [
+        {"hosts": "*", "ports": "443", "proto": "TCP", "action": "BLOCK", "enabled": true},
+        {"hosts": "192.0.2.10", "ports": "*", "proto": "BOTH", "action": "DIRECT", "enabled": true}
+      ],
+      "sample": {"ip": "192.0.2.10", "domains": [], "port": 443, "proto": "TCP"},
+      "expectIndex": {"windows": 0, "macos": 0, "linux": 0, "android": 0, "ios": 0}
+    }
+  ],
+  "boundaryCases": [
+    {
+      "id": "unknown_executable",
+      "rules": [{"process": "curl", "action": "DIRECT"}, {"process": "*", "action": "BLOCK"}],
+      "sample": {"ip": "192.0.2.10", "port": 443, "proto": "TCP", "executablePath": null},
+      "expect": {"linux": {"index": 1, "action": "BLOCK"}}
+    },
+    {
+      "id": "known_executable",
+      "rules": [{"process": "curl", "action": "DIRECT"}, {"process": "*", "action": "BLOCK"}],
+      "sample": {"ip": "192.0.2.10", "port": 443, "proto": "TCP", "executablePath": "/usr/bin/curl"},
+      "expect": {"linux": {"index": 0, "action": "DIRECT"}}
+    },
+    {
+      "id": "unmatched_with_mobile_default",
+      "rules": [{"ports": "80", "action": "DIRECT"}],
+      "sample": {"ip": "192.0.2.10", "port": 443, "proto": "TCP"},
+      "mobileDefault": "BLOCK",
+      "expect": {
+        "windows": {"result": "NO_MATCH", "nativeAction": "DIRECT"},
+        "macos": {"result": "NO_MATCH"},
+        "linux": {"result": "NO_MATCH"},
+        "android": {"result": "NO_MATCH", "nativeAction": "BLOCK"},
+        "ios": {"result": "NO_MATCH", "nativeAction": "BLOCK"}
+      }
+    },
+    {
+      "id": "invalid_prefix",
+      "matchCase": "ipv4_cidr_invalid_prefix",
+      "expect": {
+        "windows": {"result": "NO_MATCH"},
+        "macos": {"result": "NO_MATCH"},
+        "linux": {"result": "CONFIG_ERROR"},
+        "android": {"result": "NO_MATCH"},
+        "ios": {"result": "NO_MATCH"}
+      }
+    }
+  ]
+}

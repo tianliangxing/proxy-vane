@@ -1,0 +1,116 @@
+name: Shared Contracts & Unit Tests
+
+on:
+  push:
+    branches: [ master, main, dev ]
+    paths:
+      - 'tests/**'
+      - 'ui/**'
+      - 'desktop-tauri/**'
+      - 'MacOS/ProxyVane/ProxyVane/**'
+      - 'MacOS/ProxyVane/extension/**'
+      - 'MacOS/tests/**'
+      - 'Linux/src/pb_rules.c'
+      - 'Linux/src/pb_rules.h'
+      - 'Linux/src/pb_dns.c'
+      - 'Linux/src/pb_dns.h'
+      - 'Linux/src/tests/**'
+      - 'Linux/profile/**'
+      - 'iOS/ProxyVane/**'
+      - 'iOS/tests/**'
+      - 'Windows/src/pb_http.c'
+      - 'Windows/src/pb_internal.h'
+      - 'Windows/tests/run_http_connect_host.sh'
+      - 'Windows/tests/test_http_connect_host.c'
+      - '.github/workflows/ci-shared.yml'
+  pull_request:
+    branches: [ master, main, dev ]
+    paths:
+      - 'tests/**'
+      - 'ui/**'
+      - 'desktop-tauri/**'
+      - 'MacOS/ProxyVane/ProxyVane/**'
+      - 'MacOS/ProxyVane/extension/**'
+      - 'MacOS/tests/**'
+      - 'Linux/src/pb_rules.c'
+      - 'Linux/src/pb_rules.h'
+      - 'Linux/src/pb_dns.c'
+      - 'Linux/src/pb_dns.h'
+      - 'Linux/src/tests/**'
+      - 'Linux/profile/**'
+      - 'iOS/ProxyVane/**'
+      - 'iOS/tests/**'
+      - 'Windows/src/pb_http.c'
+      - 'Windows/src/pb_internal.h'
+      - 'Windows/tests/run_http_connect_host.sh'
+      - 'Windows/tests/test_http_connect_host.c'
+      - '.github/workflows/ci-shared.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shared-linux:
+    name: UI, Rust, Linux Rules/Profile & Windows HTTP Shim
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Install Linux Tauri system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run shared UI tests
+        run: node --test ui/tests/*.mjs
+
+      - name: Run Rust desktop library tests
+        run: cargo test --manifest-path desktop-tauri/Cargo.toml --lib --locked
+
+      - name: Validate shared vectors and replay Linux rules
+        run: python3 tests/vectors/check --replay linux
+
+      - name: Run Linux profile tests (ASan + UBSan)
+        run: bash Linux/profile/tests/run_tests.sh
+
+      - name: Run Windows HTTP CONNECT host shim tests
+        run: bash Windows/tests/run_http_connect_host.sh
+
+  shared-macos:
+    name: Apple Host Logic, Contracts & macOS Replay
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - name: Validate shared vectors, contracts, and macOS replay
+        run: python3 tests/vectors/check --contracts --replay macos
+
+      - name: Run macOS logic suite
+        run: bash MacOS/tests/logic/run.sh
+
+      - name: Verify iOS host contracts with space-containing path
+        run: |
+          TMP_BASE="$(mktemp -d)"
+          trap 'rm -rf "$TMP_BASE"' EXIT
+          SPACE_DIR="$TMP_BASE/path with spaces"
+          mkdir -p "$SPACE_DIR"
+          cp -R iOS tests "$SPACE_DIR/"
+          bash "$SPACE_DIR/iOS/tests/run.sh" --contracts

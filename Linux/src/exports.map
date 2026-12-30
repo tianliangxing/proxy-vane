@@ -1,0 +1,6 @@
+{
+    global:
+        ProxyVane_*;
+    local:
+        *;
+};

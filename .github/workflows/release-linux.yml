@@ -1,0 +1,193 @@
+name: Release ProxyVane Linux
+
+on:
+  # manual only, so creating a release no longer triggers every OS build. create
+  # the release, then run just the workflow for the OS you want against its tag.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build and attach the installer to (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    # one archive per architecture: ProxyVane-Linux-x64-v<version>.tar.gz (x86_64) and ProxyVane-Linux-arm64-v<version>.tar.gz
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            arch: x86_64
+            archive_prefix: ProxyVane-Linux-x64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            archive_prefix: ProxyVane-Linux-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+    if: github.actor == github.repository_owner
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      with:
+        ref: ${{ inputs.tag }}
+
+    - name: Confirm the architecture
+      run: |
+        [ "$(uname -m)" = "$ARCH" ] || { echo "✗ expected $ARCH, this runner is $(uname -m)"; exit 1; }
+        echo "✓ $ARCH"
+      shell: bash
+      env:
+        ARCH: ${{ matrix.arch }}
+
+    - name: Install build dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          build-essential \
+          gcc \
+          make \
+          bzip2 \
+          clang \
+          linux-tools-common \
+          linux-tools-generic \
+          libbpf-dev \
+          libgtk-3-dev \
+          libwebkit2gtk-4.1-dev \
+          libayatana-appindicator3-dev \
+          librsvg2-dev \
+          pkg-config
+      shell: bash
+
+    - name: Set up Rust toolchain (for unified Tauri v2 desktop GUI)
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Locate bpftool
+      # the runner image's kernel tools can lack the bpftool binary; the script looks everywhere, installs the package
+      # for the running kernel if needed, and prints what is on the machine when it fails (Linux/ci/find-bpftool.sh)
+      run: bash Linux/ci/find-bpftool.sh
+      shell: bash
+
+    - name: Build project
+      run: |
+        cd Linux
+        chmod +x build.sh
+        ./build.sh
+      shell: bash
+
+    - name: Copy setup script to output
+      run: |
+        echo "Copying setup.sh to output directory..."
+        cp Linux/setup.sh Linux/output/
+        chmod +x Linux/output/setup.sh
+        echo "✓ Setup script copied"
+      shell: bash
+
+    - name: Verify build output
+      run: |
+        echo "=== Build Output ==="
+        ls -lh Linux/output/
+        echo ""
+        if [ -f "Linux/output/libproxyvane.so" ]; then
+          echo "✓ Library built successfully"
+          file Linux/output/libproxyvane.so
+        else
+          echo "✗ Library build failed"
+          exit 1
+        fi
+        echo ""
+        if [ -f "Linux/output/proxyvane" ]; then
+          echo "✓ CLI built successfully"
+          file Linux/output/proxyvane
+        else
+          echo "✗ CLI build failed"
+          exit 1
+        fi
+        echo ""
+        if [ -f "Linux/output/ProxyVaneGUI" ]; then
+          echo "✓ GUI built successfully"
+          file Linux/output/ProxyVaneGUI
+        else
+          echo "✗ GUI build failed"
+          exit 1
+        fi
+        echo ""
+        for f in setup.sh LICENSE THIRD_PARTY_NOTICES.md; do
+          if [ -f "Linux/output/$f" ]; then
+            echo "✓ $f present"
+          else
+            echo "✗ $f missing"
+            exit 1
+          fi
+        done
+      shell: bash
+
+    - name: Extract version from tag
+      id: version
+      run: |
+        VERSION="$TAG"
+        # Remove 'v' prefix if present
+        VERSION="${VERSION#v}"
+        echo "version=$VERSION" >> $GITHUB_OUTPUT
+        echo "Version: $VERSION"
+      shell: bash
+      env:
+        TAG: ${{ inputs.tag }}
+
+    - name: Create release archive
+      run: |
+        ARCHIVE_NAME="${ARCHIVE_PREFIX}-v${VERSION}.tar.gz"
+
+        echo "Creating archive: $ARCHIVE_NAME"
+        cd Linux/output
+        tar -czf "../$ARCHIVE_NAME" ./*
+
+        echo ""
+        echo "Archive created successfully:"
+        ls -lh "../$ARCHIVE_NAME"
+
+        # Move archive to root for upload
+        mv "../$ARCHIVE_NAME" "../../$ARCHIVE_NAME"
+        cd ../..
+        sha256sum "$ARCHIVE_NAME"
+      shell: bash
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+        ARCHIVE_PREFIX: ${{ matrix.archive_prefix }}
+
+    - name: List release files
+      run: |
+        echo ""
+        echo "==================================="
+        echo "Release Files:"
+        echo "==================================="
+        ls -lh ProxyVane-Linux*.tar.gz
+
+        echo ""
+        echo "Archive contents:"
+        tar -tzf ProxyVane-Linux*-v*.tar.gz
+      shell: bash
+
+    - name: Upload archive to release
+      run: |
+        gh release upload "$TAG" "${ARCHIVE_PREFIX}-v"*.tar.gz --clobber
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ inputs.tag }}
+        ARCHIVE_PREFIX: ${{ matrix.archive_prefix }}
+
+    - name: Upload build artifacts
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      with:
+        name: ProxyVane-Linux-${{ matrix.arch }}-Release-${{ steps.version.outputs.version }}
+        path: |
+          ProxyVane-Linux*-v*.tar.gz
+        retention-days: 90

@@ -1,0 +1,72 @@
+package io.github.shuangxingtian.proxyvane.ui;
+
+import android.content.Context;
+import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.view.View;
+import android.widget.TextView;
+
+import androidx.core.content.ContextCompat;
+import androidx.core.view.ViewCompat;
+
+import io.github.shuangxingtian.proxyvane.R;
+import io.github.shuangxingtian.proxyvane.model.AppConfig;
+import io.github.shuangxingtian.proxyvane.model.ProxyConfig;
+
+import java.util.List;
+
+public final class ProxiesFragment extends EditableListFragment<ProxyConfig> {
+    @Override
+    int titleRes() {
+        return R.string.proxies_title;
+    }
+
+    @Override
+    int emptyRes() {
+        return R.string.proxies_empty;
+    }
+
+    @Override
+    int footerRes() {
+        return R.string.proxies_footer;
+    }
+
+    @Override
+    List<ProxyConfig> items(AppConfig config) {
+        return config.proxies;
+    }
+
+    @Override
+    void bind(ProxyConfig proxy, int position, TextView title, TextView subtitle, TextView badge) {
+        Context context = requireContext();
+        title.setText(proxy.displayName());
+        subtitle.setText(proxy.kind.name() + " · " + proxy.host + ":" + proxy.port);
+
+        if (position == 0) {
+            badge.setText(R.string.proxy_default_badge);
+            badge.setTextColor(ContextCompat.getColor(context, R.color.brand_on_primary_container));
+            ViewCompat.setBackgroundTintList(badge,
+                    ColorStateList.valueOf(ContextCompat.getColor(context, R.color.brand_primary_container)));
+        } else {
+            badge.setText(proxy.kind.name());
+            badge.setTextColor(ContextCompat.getColor(context, R.color.pill_direct_fg));
+            ViewCompat.setBackgroundTintList(badge,
+                    ColorStateList.valueOf(ContextCompat.getColor(context, R.color.pill_direct_bg)));
+        }
+        badge.setVisibility(View.VISIBLE);
+    }
+
+    @Override
+    void open(ProxyConfig proxy) {
+        Intent intent = new Intent(requireContext(), ProxyEditorActivity.class);
+        if (proxy != null) {
+            intent.putExtra(EditorActivity.EXTRA_ID, proxy.id);
+        }
+        startActivity(intent);
+    }
+
+    @Override
+    void remove(AppConfig config, ProxyConfig proxy) {
+        config.removeProxy(proxy.id);
+    }
+}

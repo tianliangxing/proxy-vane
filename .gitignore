@@ -1,0 +1,176 @@
+## Windows
+
+*.exe
+*.dll
+*.sys
+*.zip
+*.py
+build/**
+*.pyc
+Windows/gui/bin/**
+Windows/gui/obj/**
+Windows/cli/bin/**
+Windows/cli/obj/**
+.vscode/**
+Windows/output/*.pdb
+
+## macOS / Xcode / Swift
+
+# Build environment
+MacOS/ProxyVane/.env
+MacOS/ProxyVane/output/
+MacOS/ProxyVane/build/
+MacOS/ProxyVane/provision/**
+
+# Signing configuration files (sensitive)
+MacOS/ProxyVane/Signing-App.xcconfig
+MacOS/ProxyVane/Signing-Extension.xcconfig
+MacOS/ProxyVane/Signing-Config.xcconfig
+
+# Xcode
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+DerivedData/
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# CocoaPods
+Pods/
+*.xcworkspace
+!default.xcworkspace
+
+# Carthage
+Carthage/Build/
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Package.resolved
+
+# Playgrounds
+timeline.xctimeline
+playground.xcworkspace
+
+# Swift
+*.swp
+*~.nib
+*.swiftdoc
+*.swiftmodule
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Thumbnails
+._*
+
+# Files that might appear in the root of a volume
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+
+# Directories potentially created on remote AFP share
+.AppleDB
+.AppleDesktop
+Network Trash Folder
+Temporary Items
+.apdisk
+MacOS/ProxyVane/build/
+MacOS/ProxyVane/output/
+
+# Linux/**
+MacOS/ProxyVane/Signing-Config.xcconfig
+MacOS/ProxyVane/Signing-Config-app.xcconfig
+MacOS/ProxyVane/Signing-Config-ext.xcconfig
+Linux/output/**
+Linux/build/**
+MacOS/ProxyVane/config/Signing-Config-ext.xcconfig
+MacOS/ProxyVane/config/Signing-Config-app.xcconfig
+Linux/cli/main.o
+Linux/cli/proxyvane-cli
+Linux/src/libproxyvane.so
+Linux/src/ProxyVane.o
+Linux/src/*.o
+Linux/src/proxyvane.skel.h
+Linux/src/bpf/*.o
+Linux/cli/ProxyVane
+Linux/gui/*.o
+Linux/gui/ProxyVaneGUI
+Linux/ProxyVaneGUI
+Linux/src/tests/rules_test
+Linux/src/dns_test
+Linux/src/rules_test
+Linux/src/tests/dns_test
+Linux/**/*.o
+Linux/**/*.skel.h
+Linux/**/vmlinux.h
+Linux/gui/tests/config_test
+Linux/src/tests/relay_test
+Linux/src/tests/relay_test_*
+Linux/tests/hookbench
+Linux/tests/thrbench
+Linux/tests/api_live_test
+Linux/**/__pycache__/
+!Linux/tests/*.py
+!iOS/tests/*.py
+# Android: only sources and Gradle files are tracked
+Android/.gradle/
+Android/.idea/
+Android/**/build/
+Android/**/.cxx/
+Android/**/*.iml
+Android/local.properties
+Android/captures/
+Android/app/src/main/jni/hev-socks5-tunnel/
+Android/**/*.jks
+Android/**/*.keystore
+Android/keystore.properties
+Android/**/*.apk
+Android/**/*.aab
+Android/app/release/
+Android/**/.DS_Store
+# iOS: only sources and project.yml are tracked
+iOS/Signing.xcconfig
+iOS/ProxyVane.xcodeproj/
+iOS/ProxyVane/Tunnel/Info.plist
+iOS/Vendor/build/
+iOS/Vendor/hev-socks5-tunnel/
+iOS/Vendor/HevSocks5Tunnel.xcframework/
+iOS/build/
+iOS/DerivedData/
+iOS/**/xcuserdata/
+iOS/**/*.xcuserstate
+iOS/**/*.mobileprovision
+iOS/**/*.p12
+iOS/**/*.cer
+iOS/**/*.certSigningRequest
+iOS/**/*.ipa
+iOS/**/*.dSYM/
+iOS/**/.DS_Store
+# Windows build intermediates (MSVC import lib / export file / objects)
+Windows/*.exp
+Windows/*.lib
+Windows/*.obj
+Windows/**/*.obj
+Windows/gui/*.res
+Windows/**/*.res
+Windows/tests/out/
+
+Windows/tests/e2e/out/
+Windows/tests/e2e/out_service/
+
+# the end-to-end test helper is a script we ship
+!Windows/tests/e2e/*.py
+desktop-tauri/gen/
+
+# Rust build caches (keep source and Cargo.lock files)
+**/target/

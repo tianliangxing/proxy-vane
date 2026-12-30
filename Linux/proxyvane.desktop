@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=ProxyVane
+Name[zh_CN]=寻风
+Comment=Cross-platform per-application proxy router
+Comment[zh_CN]=跨平台进程级透明代理路由器
+Exec=/usr/local/bin/ProxyVaneGUI
+Icon=proxyvane
+Terminal=false
+Categories=Network;Security;
+StartupWMClass=ProxyVaneGUI
+StartupNotify=false
