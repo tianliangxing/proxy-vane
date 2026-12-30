@@ -506,5 +506,11 @@ export function createMockBridge() {
       await new Promise((r) => setTimeout(r, 450));
       return { isUpdateAvailable: false, latestVersion: '3.2.0' };
     },
+    async setWindowTheme(theme) {
+      return { ok: true, resolved: theme === 'dark' ? 'dark' : 'light' };
+    },
+    async setAppLocale(locale) {
+      return { ok: true, locale };
+    },
   };
 }

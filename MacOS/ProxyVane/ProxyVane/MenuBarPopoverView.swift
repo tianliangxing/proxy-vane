@@ -2,8 +2,22 @@ import SwiftUI
 
 struct MenuBarPopoverView: View {
     @ObservedObject var viewModel: ProxyVaneViewModel
+    @AppStorage("uiLocale") private var uiLocale: String = "zh-CN"
     let onOpenMain: () -> Void
     let onQuit: () -> Void
+
+    private var isZh: Bool { uiLocale.lowercased().hasPrefix("zh") }
+
+    private var statusSubtitle: String {
+        if let err = viewModel.routingError { return err }
+        if viewModel.routing.pending {
+            return isZh ? "等待网络扩展就绪" : "Waiting for extension"
+        }
+        if viewModel.isPaused {
+            return isZh ? "已暂停（全部直连）" : "Paused (All Direct)"
+        }
+        return isZh ? "代理运行中" : "Routing Active"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -14,9 +28,9 @@ struct MenuBarPopoverView: View {
                     .frame(width: 9, height: 9)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("ProxyVane")
+                    Text(isZh ? "寻风" : "ProxyVane")
                         .font(.system(size: 13.5, weight: .semibold))
-                    Text(viewModel.routingError ?? (viewModel.routing.pending ? "Waiting for extension" : (viewModel.isPaused ? "Paused (All Direct)" : "Routing Active")))
+                    Text(statusSubtitle)
                         .font(.system(size: 11))
                         .foregroundColor(.secondary)
                 }
@@ -36,11 +50,11 @@ struct MenuBarPopoverView: View {
 
             // Active Profile Switcher
             VStack(alignment: .leading, spacing: 4) {
-                Text("Profile")
+                Text(isZh ? "配置方案" : "Profile")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.secondary)
 
-                Picker("Profile", selection: Binding(
+                Picker(isZh ? "配置方案" : "Profile", selection: Binding(
                     get: { viewModel.activeProfile },
                     set: { name in viewModel.runRoutingAction { try await viewModel.switchProfile(to: name) } }
                 )) {
@@ -55,7 +69,7 @@ struct MenuBarPopoverView: View {
             // Default Proxy Quick Selector
             if !viewModel.proxyConfigs.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Default Proxy")
+                    Text(isZh ? "默认代理" : "Default Proxy")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(.secondary)
 
@@ -89,7 +103,7 @@ struct MenuBarPopoverView: View {
 
             // Quick DNS Toggle
             HStack {
-                Text("DNS Proxy")
+                Text(isZh ? "DNS 域名匹配" : "DNS Domain Matching")
                     .font(.system(size: 12))
                 Spacer()
                 Toggle("", isOn: Binding(
@@ -106,13 +120,13 @@ struct MenuBarPopoverView: View {
             // Footer Actions
             HStack(spacing: 8) {
                 Button(action: onOpenMain) {
-                    Text("Open ProxyVane")
+                    Text(isZh ? "打开主界面" : "Open ProxyVane")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
 
-                Button("Quit", action: onQuit)
+                Button(isZh ? "退出" : "Quit", action: onQuit)
                     .controlSize(.small)
             }
         }

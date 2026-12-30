@@ -105,8 +105,54 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private var closeToMenuBar: Bool { UserDefaults.standard.bool(forKey: "closeToMenuBar") }
 
+    private static let windowThemeKey = "uiWindowTheme"
+    private static let lightCanvasColor = NSColor(srgbRed: 0xF7 / 255.0, green: 0xF6 / 255.0, blue: 0xF3 / 255.0, alpha: 1.0)
+    private static let darkCanvasColor = NSColor(srgbRed: 0x18 / 255.0, green: 0x18 / 255.0, blue: 0x1A / 255.0, alpha: 1.0)
+    private static let dynamicCanvasColor = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? darkCanvasColor : lightCanvasColor
+    }
+
+    @discardableResult
+    @MainActor
+    static func applyWindowTheme(_ theme: String, persist: Bool = true) -> String {
+        let normalized: String
+        switch theme {
+        case "light", "dark", "system": normalized = theme
+        default: normalized = "light"
+        }
+        if persist {
+            UserDefaults.standard.set(normalized, forKey: windowThemeKey)
+        }
+        let appearance: NSAppearance?
+        let bgColor: NSColor
+        switch normalized {
+        case "light":
+            appearance = NSAppearance(named: .aqua)
+            bgColor = lightCanvasColor
+        case "dark":
+            appearance = NSAppearance(named: .darkAqua)
+            bgColor = darkCanvasColor
+        default:
+            appearance = nil
+            bgColor = dynamicCanvasColor
+        }
+        NSApp.appearance = appearance
+        if let window = mainWindow {
+            window.appearance = appearance
+            window.backgroundColor = bgColor
+            window.titlebarSeparatorStyle = .none
+        }
+        let effective = (mainWindow?.effectiveAppearance ?? NSApp.effectiveAppearance)
+        return effective.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? "dark" : "light"
+    }
+
+    static var savedWindowTheme: String {
+        UserDefaults.standard.string(forKey: windowThemeKey) ?? "light"
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared = self
+        AppDelegate.applyWindowTheme(AppDelegate.savedWindowTheme, persist: false)
         setupStatusItem()
         LoginItem.syncOnLaunch()
 
@@ -200,7 +246,9 @@ struct WindowAccessor: NSViewRepresentable {
             AppDelegate.mainWindow = window
             window.delegate = AppDelegate.shared
             window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
             window.isMovableByWindowBackground = true
+            AppDelegate.applyWindowTheme(AppDelegate.savedWindowTheme, persist: false)
             if AppDelegate.startHidden {
                 AppDelegate.startHidden = false
                 window.orderOut(nil)

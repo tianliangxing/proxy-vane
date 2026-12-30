@@ -301,6 +301,18 @@ final class WebBridgeHandler: NSObject, WKScriptMessageHandler {
                 "error": (info.error as Any?) ?? NSNull()
             ] as [String: Any]
 
+        case "set_window_theme":
+            let theme = (params["theme"] as? String) ?? "light"
+            let resolved = AppDelegate.applyWindowTheme(theme)
+            return ["ok": true, "resolved": resolved]
+
+        case "set_app_locale":
+            let raw = (params["locale"] as? String) ?? "zh-CN"
+            let normalized = raw.lowercased().hasPrefix("zh") ? "zh-CN" : "en"
+            UserDefaults.standard.set(normalized, forKey: "uiLocale")
+            AppDelegate.shared?.refreshPopoverContent()
+            return ["ok": true, "locale": normalized]
+
         default:
             return ["ok": false, "error": "Unknown method: \(method)"]
         }

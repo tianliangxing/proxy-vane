@@ -31,12 +31,35 @@ const VIEWS = {
   settings: { mount: mountSettings, update: updateSettings },
 };
 
+let windowThemeSeq = 0;
+
+function syncWindowTheme(theme = store.theme) {
+  if (!bridge.setWindowTheme) return;
+  const seq = ++windowThemeSeq;
+  Promise.resolve(bridge.setWindowTheme(theme)).then((res) => {
+    if (seq !== windowThemeSeq) return;
+    if (store.theme === 'system'
+      && (res?.resolved === 'dark' || res?.resolved === 'light')
+      && document.documentElement.dataset.theme !== res.resolved) {
+      document.documentElement.dataset.theme = res.resolved;
+      render('all');
+    }
+  }).catch(() => {});
+}
+
+function syncAppLocale() {
+  if (!bridge.setAppLocale) return;
+  Promise.resolve(bridge.setAppLocale(resolveLocale(store.language))).catch(() => {});
+}
+
 const actions = createActions({
   bridge,
   store,
   t,
   showToast,
   updateSidebar,
+  syncWindowTheme,
+  syncAppLocale,
   downloadJson,
   copyText: (text) => navigator.clipboard?.writeText(text).catch(() => {}),
   openProfilePopover,
@@ -99,6 +122,7 @@ window.addEventListener('resize', closeContextMenu);
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
   if (store.theme === 'system') {
     store.applyAppearance();
+    syncWindowTheme('system');
     render('all');
   }
 });
@@ -127,6 +151,8 @@ bridge.subscribe((event, payload) => {
 
 async function bootstrap() {
   store.applyAppearance();
+  syncWindowTheme(store.theme);
+  syncAppLocale();
   await lifecycle.resync(true);
   if (Array.isArray(store.storageNotices) && store.storageNotices.length > 0) {
     showToast(store.storageNotices[0].message);

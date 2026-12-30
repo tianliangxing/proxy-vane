@@ -74,19 +74,24 @@ export function renderHeroCardHtml() {
       <div style="display:flex;align-items:center;gap:6px;min-width:0">
         <span class="card-sub cell-ellipsis" style="font-size:11.5px">
           ${defProxy
-            ? esc(defProxy.health?.exitIp ? proxyDisplayName(defProxy) : (defProxy.health?.checkedAt || t('dash.clickToTest')))
+            ? esc(defProxy.health?.exitIp
+              ? (defProxy.health.checkedAt ? `${proxyDisplayName(defProxy)} · ${defProxy.health.checkedAt}` : proxyDisplayName(defProxy))
+              : (defProxy.health?.checkedAt || t('dash.clickToTest')))
             : esc(t('dash.defaultProxy'))}
         </span>
       </div>
       <div style="display:flex;align-items:center;gap:4px;flex-shrink:0">
         ${defProxy ? `
-          <button class="btn btn-ghost btn-icon sm" data-dash-action="test-default" title="${esc(t('dash.testNow'))}">
-            ${icon('zap', 13)}
+          <button
+            class="btn btn-ghost btn-sm"
+            data-dash-action="test-default"
+            ${store.testingProxyIds.has(defProxy.id) ? 'disabled' : ''}
+            style="height:24px;padding:0 7px;font-size:11.5px"
+            title="${esc(t('dash.testNow'))}"
+          >
+            ${icon('zap', 12)} ${esc(store.testingProxyIds.has(defProxy.id) ? t('proxies.testing') : t('dash.testNow'))}
           </button>
         ` : ''}
-        <button class="btn btn-ghost btn-sm" data-dash-action="go-proxies" style="height:24px;padding:0 6px;font-size:11.5px">
-          ${esc(t('proxies.title'))} ${icon('chevronRight', 12)}
-        </button>
       </div>
     </div>
   `;
@@ -132,35 +137,83 @@ export function renderTrafficCardHtml() {
   `;
 }
 
-export function renderRulesCardHtml() {
-  const activeRules = store.rules.filter((r) => r.enabled).length;
-  const totalRules = store.rules.length;
+export function renderProxiesCardHtml() {
+  const proxies = store.proxies;
+  const defProxy = store.effectiveDefaultProxy;
+  const testableCount = proxies.filter((p) => p.type !== 'chain').length;
+  const healthyCount = proxies.filter((p) => p.health?.status === 'ok' || p.health?.status === 'warn').length;
+  const countLabel = healthyCount > 0 && proxies.length > 1
+    ? `${healthyCount}/${proxies.length}`
+    : String(proxies.length);
+
+  // Keep the active default proxy pinned first, then up to one alternate for quick switching.
+  const ordered = defProxy
+    ? [defProxy, ...proxies.filter((p) => p.id !== defProxy.id)]
+    : proxies;
+  const visible = ordered.slice(0, 2);
+
+  const listHtml = visible.length === 0
+    ? `
+      <div class="dash-proxy-empty">
+        <span class="card-sub" style="font-size:12px">${esc(t('dash.noProxy'))}</span>
+      </div>
+      <div class="dash-proxy-foot dash-proxy-foot-end">
+        <button class="btn btn-ghost btn-sm" data-dash-action="go-proxies" style="height:22px;padding:0 6px;font-size:11.5px">
+          ${esc(t('proxies.title'))} ${icon('chevronRight', 12)}
+        </button>
+      </div>
+    `
+    : `
+      <div class="dash-proxy-list">
+        ${visible.map((p) => {
+          const isDef = defProxy && p.id === defProxy.id;
+          const protoTag = p.type === 'chain'
+            ? `CHAIN·${p.chain?.length || 0}`
+            : String(p.type || 'socks5').toUpperCase();
+          return `
+            <button
+              class="dash-proxy-row ${isDef ? 'active' : ''}"
+              data-dash-proxy-switch="${esc(p.id)}"
+              aria-pressed="${isDef ? 'true' : 'false'}"
+              title="${esc(isDef ? t('dash.currentDefault') : t('dash.switchDefaultHint'))}"
+            >
+              <span class="dash-proxy-row-left">
+                <span class="dash-proxy-dot ${isDef ? 'active' : ''}"></span>
+                <span class="dash-proxy-name cell-ellipsis">${esc(proxyDisplayName(p))}</span>
+                <span class="dash-proxy-proto mono">${esc(protoTag)}</span>
+              </span>
+              <span class="dash-proxy-row-right">
+                ${proxyHealthPillHtml(p, store.testingProxyIds.has(p.id), { compact: true })}
+              </span>
+            </button>
+          `;
+        }).join('')}
+      </div>
+      <div class="dash-proxy-foot">
+        <button class="btn btn-ghost btn-sm" data-dash-action="add-proxy" style="height:22px;padding:0 6px;font-size:11.5px">
+          ${icon('plus', 12)} ${esc(t('dash.addProxyNow'))}
+        </button>
+        <button class="btn btn-ghost btn-sm" data-dash-action="go-proxies" style="height:22px;padding:0 6px;font-size:11.5px">
+          ${esc(proxies.length > 2 ? t('dash.allProxies', { count: proxies.length }) : t('proxies.title'))} ${icon('chevronRight', 12)}
+        </button>
+      </div>
+    `;
 
   return `
     <div class="dash-metric-head">
-      <span class="card-sub" style="font-weight:600">${esc(t('dash.activeRules'))}</span>
-      <button class="btn btn-ghost btn-sm" data-dash-action="sim-rule" style="height:24px;padding:0 6px;font-size:11.5px">
-        ${icon('flask', 12)} ${esc(t('rules.testMatch'))}
-      </button>
-    </div>
-
-    <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px">
-      <div style="display:flex;align-items:baseline;gap:6px">
-        <span style="font-family:var(--font-display);font-size:24px;font-weight:700;line-height:1" class="num">${activeRules}</span>
-        <span class="card-sub num" style="font-size:12px">/ ${totalRules}</span>
+      <div style="display:flex;align-items:center;gap:6px;min-width:0">
+        <span class="card-sub" style="font-weight:600">${esc(t('proxies.title'))}</span>
+        <span class="pill pill-neutral num" style="height:19px;font-size:10.5px">${esc(countLabel)}</span>
       </div>
-      <button class="btn btn-ghost btn-sm" data-dash-action="go-rules" style="height:24px;padding:0 6px;font-size:11.5px">
-        ${esc(t('nav.rules'))} ${icon('chevronRight', 12)}
+      <button
+        class="btn btn-ghost btn-sm"
+        data-dash-action="test-all-proxies"
+        ${store.testingAll || testableCount === 0 ? 'disabled' : ''}
+        style="height:24px;padding:0 6px;font-size:11.5px"
+      >
+        ${icon('zap', 12)} ${esc(store.testingAll ? t('proxies.testing') : t('proxies.testAll'))}
       </button>
     </div>
-
-    <div class="dash-metric-actions">
-      <button class="btn btn-sm" data-dash-action="add-rule" style="height:26px;flex:1;justify-content:center">
-        ${icon('plus', 12)} ${esc(t('dash.addRule'))}
-      </button>
-      <button class="btn btn-sm" data-dash-action="open-templates" style="height:26px;flex:1;justify-content:center">
-        ${icon('sparkles', 12)} ${esc(t('rules.fromTemplate'))}
-      </button>
-    </div>
+    ${listHtml}
   `;
 }

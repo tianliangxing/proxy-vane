@@ -4,7 +4,7 @@ import { icon } from '../../icons.js';
 import { esc } from '../../utils.js';
 import { patchHtml } from '../../dom.js';
 import { renderHealthStripHtml } from './healthStrip.js';
-import { renderHeroCardHtml, renderTrafficCardHtml, renderRulesCardHtml } from './heroCard.js';
+import { renderHeroCardHtml, renderTrafficCardHtml, renderProxiesCardHtml } from './heroCard.js';
 import { renderControlStripHtml } from './controlStrip.js';
 import { collectUnproxiedApps, renderActivityPanelHtml } from './activityPanel.js';
 import { renderAppRulesPanelHtml } from './appRulesPanel.js';
@@ -30,7 +30,7 @@ export function mountDashboard(root, actions) {
       <div class="dash-row-top">
         <div class="dash-hero" id="dash-hero-card"></div>
         <div class="dash-metric" id="dash-traffic-card"></div>
-        <div class="dash-metric" id="dash-rules-card"></div>
+        <div class="dash-metric" id="dash-proxies-card"></div>
       </div>
 
       <div class="dash-controls" id="dash-controls-strip"></div>
@@ -56,8 +56,14 @@ export function mountDashboard(root, actions) {
               <span class="pill pill-neutral num" id="dash-app-count" style="height:19px;font-size:10.5px">0</span>
             </div>
             <div style="display:flex;align-items:center;gap:2px;flex-shrink:0">
-              <button class="btn btn-ghost btn-sm" data-dash-action="open-templates" style="height:24px;padding:0 6px;font-size:11.5px">
+              <button class="btn btn-ghost btn-sm" data-dash-action="add-rule" title="${esc(t('dash.addRule'))}" style="height:24px;padding:0 6px;font-size:11.5px">
+                ${icon('plus', 12)} ${esc(t('dash.newRuleShort'))}
+              </button>
+              <button class="btn btn-ghost btn-sm" data-dash-action="open-templates" title="${esc(t('rules.fromTemplate'))}" style="height:24px;padding:0 6px;font-size:11.5px">
                 ${icon('sparkles', 12)} ${esc(t('rules.fromTemplate'))}
+              </button>
+              <button class="btn btn-ghost btn-icon sm" data-dash-action="sim-rule" title="${esc(t('rules.testMatch'))}" aria-label="${esc(t('rules.testMatch'))}" style="width:24px;height:24px">
+                ${icon('flask', 12)}
               </button>
               <button class="btn btn-ghost btn-sm" data-dash-action="go-rules" style="height:24px;padding:0 6px;font-size:11.5px">
                 ${esc(t('nav.rules'))} ${icon('chevronRight', 12)}
@@ -97,6 +103,7 @@ export function mountDashboard(root, actions) {
       if (act === 'jump-focused') { store.connSegment = 'focused'; return actions.navigate('connections'); }
       if (act === 'jump-direct') { store.connSegment = 'direct'; return actions.navigate('connections'); }
       if (act === 'sim-rule') return actions.openSimulatorModal();
+      if (act === 'test-all-proxies') return actions.testAllProxies();
       if (act === 'test-default') {
         const dp = store.effectiveDefaultProxy;
         if (dp) actions.testProxy(dp, true);
@@ -113,6 +120,15 @@ export function mountDashboard(root, actions) {
         if (p) actions.testProxy(p, true);
         return;
       }
+    }
+
+    const proxySwitch = e.target.closest('[data-dash-proxy-switch]');
+    if (proxySwitch) {
+      const targetId = proxySwitch.dataset.dashProxySwitch;
+      if (targetId && store.effectiveDefaultProxy?.id !== targetId) {
+        actions.setDefaultProxy(targetId);
+      }
+      return;
     }
 
     const ruleToggle = e.target.closest('[data-dash-rule-toggle]');
@@ -155,7 +171,7 @@ export function updateDashboard(root) {
 
   patchSlot(root, 'hero', '#dash-hero-card', renderHeroCardHtml());
   patchSlot(root, 'traffic', '#dash-traffic-card', renderTrafficCardHtml());
-  patchSlot(root, 'rules', '#dash-rules-card', renderRulesCardHtml());
+  patchSlot(root, 'proxies', '#dash-proxies-card', renderProxiesCardHtml());
   patchSlot(root, 'controls', '#dash-controls-strip', renderControlStripHtml());
 
   const focusedCount = store.connections.filter((c) => c.routeKind !== 'direct').length;

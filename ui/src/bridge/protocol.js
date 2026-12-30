@@ -192,6 +192,8 @@ function createNativeBridge(kind, options = {}) {
     clearActivityLogs: () => invoke('clear_activity'),
     importProfileData: (jsonString) => invoke('import_profile', { jsonString }),
     checkUpdates: () => invoke('check_updates'),
+    setWindowTheme: (theme) => invoke('set_window_theme', { theme }),
+    setAppLocale: (locale) => invoke('set_app_locale', { locale }),
   };
 }
 

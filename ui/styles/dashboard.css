@@ -28,10 +28,10 @@
   flex-shrink: 0;
 }
 
-/* Row 1: Hero Status Card (2x) + Traffic Mix (1x) + Active Rules (1x) */
+/* Row 1: Hero Status Card (1.85x) + Traffic Mix (1x) + Proxy Quick-Switch (1.15x) */
 .dash-row-top {
   display: grid;
-  grid-template-columns: minmax(0, 1.85fr) minmax(0, 1fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr) minmax(0, 1.15fr);
   gap: 12px;
   flex-shrink: 0;
 }
@@ -181,6 +181,99 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.dash-proxy-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  padding: 4px 0;
+}
+
+.dash-proxy-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.dash-proxy-row {
+  width: 100%;
+  border: 1px solid transparent;
+  background: var(--bg-subtle);
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+  transition: background var(--dur-fast), border-color var(--dur-fast);
+}
+
+.dash-proxy-row:hover {
+  background: var(--bg-card-elevated);
+  border-color: var(--border-strong);
+}
+
+.dash-proxy-row.active {
+  background: var(--accent-soft);
+  border-color: var(--border-strong);
+}
+
+.dash-proxy-row-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dash-proxy-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  border: 1.5px solid var(--text-tertiary);
+}
+
+.dash-proxy-dot.active {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.dash-proxy-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.25;
+}
+
+.dash-proxy-proto {
+  font-size: 10px;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.dash-proxy-row-right {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+}
+
+.dash-proxy-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.dash-proxy-foot-end {
+  justify-content: flex-end;
 }
 
 /* Row 2: Compact 3-Tile Quick Control Strip */

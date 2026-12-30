@@ -118,6 +118,7 @@ export const store = {
     }
     document.documentElement.dataset.theme = resolvedTheme;
     document.documentElement.dataset.accent = this.accent;
+    return resolvedTheme;
   },
 
   get effectiveDefaultProxy() {

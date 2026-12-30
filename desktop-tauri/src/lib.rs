@@ -8,6 +8,7 @@ mod ipc_windows;
 mod models;
 mod profile_store;
 mod proxy_tester;
+mod tray;
 
 use controller::AppController;
 use engine::EngineClient;
@@ -22,9 +23,9 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State, WindowEvent};
+use tray::{build_tray_menu, handle_tray_menu_event, refresh_tray_menu, TrayLocale, MAIN_TRAY_ID};
 
 // Opt-in E2E evidence only. A file is used because the release Windows GUI has no console;
 // without the explicit test path, ordinary launches do no I/O and emit nothing.
@@ -106,7 +107,7 @@ fn eval_event(win: &tauri::WebviewWindow, event: &str, payload: &serde_json::Val
     }
 }
 
-fn push_event(app: &AppHandle, event: &str, payload: &serde_json::Value) {
+pub(crate) fn push_event(app: &AppHandle, event: &str, payload: &serde_json::Value) {
     // Before setup() registers UiDeliveryGate, startup events are buffered in AppController
     // and delivered via get_initial_state. Never block background IPC reader threads waiting
     // on the main UI thread while setup() is synchronously starting the engine.
@@ -143,18 +144,18 @@ fn flush_dirty_ui(app: &AppHandle, win: &tauri::WebviewWindow) {
 /// Tracks whether the user explicitly requested quitting so closing the main
 /// window to the system tray (which destroys the WebView to free renderer
 /// memory) does not terminate the background tray process.
-struct AppExitGate {
+pub(crate) struct AppExitGate {
     exiting: AtomicBool,
 }
 
 impl AppExitGate {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             exiting: AtomicBool::new(false),
         }
     }
 
-    fn mark_exiting(&self) {
+    pub(crate) fn mark_exiting(&self) {
         self.exiting.store(true, Ordering::Release);
     }
 
@@ -221,7 +222,7 @@ fn build_main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, tauri::Err
         .build()
 }
 
-fn restore_or_create_main_window(app: &AppHandle) {
+pub(crate) fn restore_or_create_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
         let _ = w.show();
@@ -279,17 +280,23 @@ fn pb_get_initial_state(state: State<'_, Arc<AppController>>) -> serde_json::Val
 #[tauri::command]
 fn pb_refresh_engine_status(
     reconnect: Option<bool>,
+    app: AppHandle,
     state: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
-    state.refresh_engine_status(reconnect.unwrap_or(false))
+    let res = state.refresh_engine_status(reconnect.unwrap_or(false));
+    refresh_tray_menu(&app);
+    res
 }
 
 #[tauri::command]
 fn pb_set_engine_enabled(
     enabled: bool,
+    app: AppHandle,
     state: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
-    state.set_engine_enabled(enabled)
+    let res = state.set_engine_enabled(enabled);
+    refresh_tray_menu(&app);
+    res
 }
 
 #[tauri::command]
@@ -298,58 +305,113 @@ fn pb_update_setting(
     value: serde_json::Value,
     #[allow(non_snake_case)] expectedProfile: Option<String>,
     #[allow(non_snake_case)] expectedRevision: Option<u64>,
+    app: AppHandle,
     state: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
-    state.update_setting_checked(key, value, expectedProfile.as_deref(), expectedRevision)
+    let is_tray_flag = key == "dnsEnabled" || key == "trafficLogging";
+    let res = state.update_setting_checked(key, value, expectedProfile.as_deref(), expectedRevision);
+    if is_tray_flag {
+        refresh_tray_menu(&app);
+    }
+    res
+}
+
+#[tauri::command]
+fn pb_set_app_locale(
+    locale: String,
+    app: AppHandle,
+    tray_locale: State<'_, Arc<TrayLocale>>,
+) -> serde_json::Value {
+    let normalized = tray_locale.set(&locale);
+    refresh_tray_menu(&app);
+    serde_json::json!({ "ok": true, "locale": normalized })
+}
+
+#[tauri::command]
+fn pb_set_window_theme(
+    theme: String,
+    window: tauri::WebviewWindow,
+) -> Result<serde_json::Value, String> {
+    let target = match theme.as_str() {
+        "light" => Some(tauri::Theme::Light),
+        "dark" => Some(tauri::Theme::Dark),
+        "system" => None,
+        _ => return Err(format!("Unsupported theme '{theme}'")),
+    };
+    let _ = window.set_theme(target);
+    let resolved = match window.theme() {
+        Ok(tauri::Theme::Dark) => "dark",
+        Ok(tauri::Theme::Light) => "light",
+        _ => if theme == "dark" { "dark" } else { "light" },
+    };
+    Ok(serde_json::json!({ "ok": true, "resolved": resolved }))
 }
 
 #[tauri::command]
 fn pb_switch_profile(
     name: String,
+    app: AppHandle,
     state: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
-    state.switch_profile(name)
+    let res = state.switch_profile(name);
+    refresh_tray_menu(&app);
+    res
 }
 
 #[tauri::command]
 fn pb_create_profile(
     name: String,
     #[allow(non_snake_case)] duplicateFrom: Option<String>,
+    app: AppHandle,
     state: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
-    state.create_profile(name, duplicateFrom)
+    let res = state.create_profile(name, duplicateFrom);
+    refresh_tray_menu(&app);
+    res
 }
 
 #[tauri::command]
 fn pb_rename_profile(
     #[allow(non_snake_case)] oldName: String,
     #[allow(non_snake_case)] newName: String,
+    app: AppHandle,
     state: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
-    state.rename_profile(oldName, newName)
+    let res = state.rename_profile(oldName, newName);
+    refresh_tray_menu(&app);
+    res
 }
 
 #[tauri::command]
 fn pb_delete_profile(
     name: String,
+    app: AppHandle,
     state: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
-    state.delete_profile(name)
+    let res = state.delete_profile(name);
+    refresh_tray_menu(&app);
+    res
 }
 
 #[tauri::command]
 fn pb_reset_corrupted_settings(
+    app: AppHandle,
     state: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
-    state.reset_corrupted_settings()
+    let res = state.reset_corrupted_settings();
+    refresh_tray_menu(&app);
+    res
 }
 
 #[tauri::command]
 fn pb_import_profile(
     #[allow(non_snake_case)] jsonString: String,
+    app: AppHandle,
     state: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
-    state.import_profile(jsonString)
+    let res = state.import_profile(jsonString);
+    refresh_tray_menu(&app);
+    res
 }
 
 #[tauri::command]
@@ -368,9 +430,12 @@ fn pb_save_proxies(
     #[allow(non_snake_case)] expectedProfile: Option<String>,
     proxies: Vec<ProxyConfig>,
     #[allow(non_snake_case)] defaultProxyId: Option<String>,
+    app: AppHandle,
     state: State<'_, Arc<AppController>>,
 ) -> Result<serde_json::Value, String> {
-    state.save_proxies_checked(proxies, defaultProxyId, expected_revision, expectedProfile.as_deref())
+    let res = state.save_proxies_checked(proxies, defaultProxyId, expected_revision, expectedProfile.as_deref());
+    refresh_tray_menu(&app);
+    res
 }
 
 #[tauri::command]
@@ -390,6 +455,7 @@ async fn pb_test_proxy(
     #[allow(non_snake_case)] targetPort: Option<u16>,
     #[allow(non_snake_case)] checkExitIp: Option<bool>,
     #[allow(non_snake_case)] exitIpEndpoint: Option<String>,
+    app: AppHandle,
     state: State<'_, Arc<AppController>>,
 ) -> Result<ProxyTestResult, String> {
     let settings = state.settings.lock().unwrap().clone();
@@ -422,6 +488,7 @@ async fn pb_test_proxy(
 
     // Drop stale health writes if profile or routing revision changed while testing.
     state.record_health_if_current(pid, result.clone(), &health_snap);
+    refresh_tray_menu(&app);
     Ok(result)
 }
 
@@ -535,6 +602,7 @@ pub fn run() {
                     "state_patch",
                     &AppController::engine_state_json(&st),
                 );
+                refresh_tray_menu(&app_for_status);
             });
 
             let engine = EngineClient::connect(on_conn, on_log, on_status);
@@ -547,23 +615,20 @@ pub fn run() {
                 activity_logs,
             ));
             let exit_gate = Arc::new(AppExitGate::new());
+            let tray_locale = Arc::new(TrayLocale::new());
             app.manage(controller.clone());
             app.manage(Arc::new(UiDeliveryGate::new()));
             app.manage(exit_gate.clone());
+            app.manage(tray_locale.clone());
 
-            // System Tray Icon & Quick Control Menu
-            let open_item = MenuItem::with_id(app, "open", "Open ProxyVane", true, None::<&str>)?;
-            let toggle_item =
-                MenuItem::with_id(app, "toggle", "Pause / Resume Proxy", true, None::<&str>)?;
-            let sep = PredefinedMenuItem::separator(app)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit ProxyVane", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open_item, &toggle_item, &sep, &quit_item])?;
+            // System Tray Icon & Bilingual Dynamic Quick Control Menu
+            let (menu, tooltip) = build_tray_menu(app.handle(), &controller, &tray_locale.get())?;
 
             let tray_ctrl = controller.clone();
             let tray_exit_gate = exit_gate.clone();
-            let mut tray_builder = TrayIconBuilder::new()
+            let mut tray_builder = TrayIconBuilder::with_id(MAIN_TRAY_ID)
                 .menu(&menu)
-                .tooltip("ProxyVane")
+                .tooltip(tooltip)
                 .show_menu_on_left_click(false)
                 .on_tray_icon_event(|tray, event| {
                     if let TrayIconEvent::Click {
@@ -575,38 +640,8 @@ pub fn run() {
                         restore_or_create_main_window(tray.app_handle());
                     }
                 })
-                .on_menu_event(move |app, event| match event.id.as_ref() {
-                    "open" => {
-                        restore_or_create_main_window(app);
-                    }
-                    "toggle" => {
-                        let currently_enabled = tray_ctrl
-                            .engine_state
-                            .lock()
-                            .map(|s| s.engine_enabled)
-                            .unwrap_or(false);
-                        let target = !currently_enabled;
-                        match tray_ctrl.set_engine_enabled(target) {
-                            Ok(patch) => push_event(app, "state_patch", &patch),
-                            Err(err) => {
-                                let st = tray_ctrl.engine_state.lock().unwrap().clone();
-                                push_event(app, "state_patch", &AppController::engine_state_json(&st));
-                                let entry = ActivityLog {
-                                    id: chrono::Utc::now().timestamp_millis() as u64,
-                                    timestamp: chrono::Local::now().format("%H:%M:%S").to_string(),
-                                    level: "ERROR".into(),
-                                    message: format!("Tray toggle failed: {err}"),
-                                };
-                                push_event(app, "activity", &serde_json::to_value(entry).unwrap_or_default());
-                            }
-                        }
-                    }
-                    "quit" => {
-                        tray_exit_gate.mark_exiting();
-                        tray_ctrl.handle_app_quit();
-                        app.exit(0);
-                    }
-                    _ => {}
+                .on_menu_event(move |app, event| {
+                    handle_tray_menu_event(app, event.id.as_ref(), &tray_ctrl, &tray_exit_gate);
                 });
             if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/32x32.png")) {
                 tray_builder = tray_builder.icon(icon);
@@ -678,6 +713,8 @@ pub fn run() {
             pb_clear_connections,
             pb_clear_activity,
             pb_check_updates,
+            pb_set_window_theme,
+            pb_set_app_locale,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ProxyVane desktop application");

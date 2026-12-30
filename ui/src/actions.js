@@ -68,6 +68,8 @@ export function createActions({
   t,
   showToast = () => {},
   updateSidebar = () => {},
+  syncWindowTheme = () => {},
+  syncAppLocale = () => {},
   downloadJson = () => {},
   copyText = () => {},
   openProfilePopover = () => {},
@@ -206,6 +208,7 @@ export function createActions({
       store.language = pref;
       store.persistPrefs?.();
       store.applyAppearance?.();
+      syncAppLocale();
       store.notify('all');
     },
 
@@ -213,6 +216,7 @@ export function createActions({
       store.theme = pref;
       store.persistPrefs?.();
       store.applyAppearance?.();
+      syncWindowTheme(pref);
       store.notify('all');
     },
 

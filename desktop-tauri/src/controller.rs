@@ -492,6 +492,35 @@ impl AppController {
         Ok(self.profile_state_json())
     }
 
+    pub fn set_default_proxy(&self, proxy_id: String) -> Result<serde_json::Value, String> {
+        let _guard = self.tx_lock.lock().map_err(|_| "Transaction lock poisoned".to_string())?;
+        let prev = self.active.lock().unwrap().clone();
+        if !prev.proxies.iter().any(|p| p.id == proxy_id) {
+            return Err(format!("Proxy '{proxy_id}' does not exist in active profile."));
+        }
+        if prev.default_proxy_id.as_deref() == Some(proxy_id.as_str()) {
+            return Ok(self.profile_state_json());
+        }
+        let mut candidate = prev.clone();
+        candidate.default_proxy_id = Some(proxy_id);
+        self.commit_profile_tx(&prev, &candidate)?;
+        self.routing_revision.fetch_add(1, Ordering::Relaxed);
+        Ok(self.profile_state_json())
+    }
+
+    pub fn toggle_profile_flag(&self, key: &str) -> Result<serde_json::Value, String> {
+        let _guard = self.tx_lock.lock().map_err(|_| "Transaction lock poisoned".to_string())?;
+        let prev = self.active.lock().unwrap().clone();
+        let mut candidate = prev.clone();
+        match key {
+            "dnsEnabled" => candidate.dns_enabled = !prev.dns_enabled,
+            "trafficLogging" => candidate.traffic_logging = !prev.traffic_logging,
+            _ => return Err(format!("Unsupported profile flag '{key}'")),
+        }
+        self.commit_profile_tx(&prev, &candidate)?;
+        Ok(self.profile_state_json())
+    }
+
     pub fn save_log_filters_checked(
         &self,
         mut filters: Vec<LogFilter>,
