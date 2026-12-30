@@ -105,6 +105,37 @@ See [MacOS/README.md](MacOS/README.md#local-unsigned-verification-build) for cre
 
 ---
 
+## Release Process
+
+ProxyVane splits release builds so every platform finishes quickly without waiting on congested GitHub Actions macOS runners:
+
+1. **Windows & Linux (GitHub Actions — automatic on tag push):**
+   - Ensure versions match across `desktop-tauri/Cargo.toml`, `MacOS/ProxyVane/build.sh`, `MacOS/ProxyVane/ProxyVane.xcodeproj/project.pbxproj`, and `iOS/project.yml`.
+   - Create and push an annotated version tag:
+     ```bash
+     git tag -a v0.1.0 -m "ProxyVane v0.1.0"
+     git push origin v0.1.0
+     ```
+   - `.github/workflows/release.yml` automatically creates the Draft Release and uploads `ProxyVane-Setup-<ver>.exe`, `ProxyVane-Linux-x64-v<ver>.tar.gz`, and `ProxyVane-Linux-arm64-v<ver>.tar.gz` (~5–8 min). *(GitHub `macos-15` builds remain opt-in only via `workflow_dispatch` with `build_macos=true`.)*
+
+2. **macOS & iOS (Local Xcode — fast, deterministic):**
+   - Prerequisites on your Mac: Xcode (with macOS + iOS SDKs), `xcodegen` (`PATH` or `~/.local/bin/xcodegen`), and authenticated `gh` CLI.
+   - Build both macOS Universal (`.zip`) and iOS unsigned (`.ipa`) locally, upload them to the Release, clean local archives, and publish the Release directly:
+     ```bash
+     scripts/release-apple-local.sh --tag v0.1.0 --upload --cleanup-artifact --publish
+     ```
+   - Individual platform helpers are also available:
+     - macOS only (with optional local ad-hoc self-signed install to `/Applications/ProxyVane.app`):
+       ```bash
+       MacOS/scripts/release-local.sh --tag v0.1.0 --upload --install-selfsigned --cleanup-artifact
+       ```
+     - iOS only:
+       ```bash
+       iOS/scripts/release-local.sh --tag v0.1.0 --upload --cleanup-artifact
+       ```
+
+---
+
 ## Pull Request Templates & Automated Checks
 
 | Platform | Template | Query Parameter |

@@ -13,9 +13,9 @@ ProxyVane is an independent, cross-platform, process-level transparent proxy rou
 | Tier | Platform | Interception Engine | Desktop / App Shell | Release Status (`v0.1.0`) | System Identifier |
 |---|---|---|---|---|---|
 | **Tier 1 (Primary)** | **Windows** | WinDivert 2.2.2 (`ProxyVaneSvc` + Named Pipe IPC) | Tauri v2 low-memory tray + shared `ui/` | Released | `io.github.shuangxingtian.proxyvane` |
-| **Tier 1 (Primary)** | **macOS** | `NEAppProxyProvider` + `NEDNSProxyProvider` System Extension | Native Swift/WKWebView + shared `ui/` + CLI | Released | `io.github.shuangxingtian.proxyvane` |
+| **Tier 1 (Primary)** | **macOS** | `NEAppProxyProvider` + `NEDNSProxyProvider` System Extension | Native Swift/WKWebView + shared `ui/` + CLI | Released (local Xcode Universal build) | `io.github.shuangxingtian.proxyvane` |
 | **Tier 1 (Primary)** | **Linux** | eBPF (`cgroup2` + BTF) daemon (`proxyvane.service`) | Tauri v2 + shared `ui/` + CLI | Released | `io.github.shuangxingtian.proxyvane` |
-| **Tier 2 (Deferred)** | **iOS** | `NEPacketTunnelProvider` + `hev-socks5-tunnel` | SwiftUI App | Source only (deferred; not in `v0.1.0` releases) | `io.github.shuangxingtian.proxyvane.ios` |
+| **Tier 2** | **iOS** | `NEPacketTunnelProvider` + `hev-socks5-tunnel` | SwiftUI App | Released (local Xcode unsigned `.ipa`) | `io.github.shuangxingtian.proxyvane.ios` |
 | **Tier 2 (Deferred)** | **Android** | `VpnService` + `hev-socks5-tunnel` | Native Android App | Source only (deferred; not in `v0.1.0` releases) | `io.github.shuangxingtian.proxyvane` |
 
 ---

@@ -1,39 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Modular local macOS release helper for ProxyVane.
-# Supports hybrid releases: GitHub builds Windows/Linux/Android; local Mac builds & uploads macOS.
+# Modular local macOS Universal unsigned app build, optional ad-hoc self-sign
+# install, and GitHub Release upload helper for ProxyVane.
+# Replaces congested GitHub Actions macOS runners with fast local Xcode builds.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-MAC_ROOT="$REPO_ROOT/MacOS/ProxyVane"
-OUTPUT_DIR="$MAC_ROOT/output"
+MACOS_ROOT="$REPO_ROOT/MacOS/ProxyVane"
+OUTPUT_DIR="$MACOS_ROOT/output"
 
-MODE="auto"
 TAG=""
+VERSION=""
 DO_UPLOAD=0
+DO_INSTALL_SELFSIGNED=0
 SKIP_TESTS=0
 CLEANUP_ARTIFACT=0
-REPO="ShuangxingTian/proxy-vane"
+REPO="tianliangxing/proxy-vane"
 WORK_DIR=""
 ARTIFACT_PATH=""
-EFFECTIVE_MODE=""
-VERSION=""
+CREATED_APP_XCCONFIG=0
+CREATED_EXT_XCCONFIG=0
 
 usage() {
   cat <<'EOF'
 Usage: MacOS/scripts/release-local.sh [options]
 
 Options:
-  --tag <vX.Y.Z>       Release tag to match and upload to (e.g. v0.1.0)
-  --auto               Auto-detect signing config & Developer ID identity (default)
-  --signed             Require signed build and produce .pkg installer
-  --unsigned           Force unsigned universal .zip build (no Gatekeeper bypass)
-  --upload             Upload resulting artifact to GitHub Release via gh
-  --skip-tests         Skip local macOS logic and UI JavaScriptCore tests
-  --cleanup-artifact   Remove local artifact in MacOS/ProxyVane/output/ after upload
-  --repo <owner/repo>  Target GitHub repository (default: ShuangxingTian/proxy-vane)
-  -h, --help           Show this help
+  --tag <vX.Y.Z>         Release tag to name and upload the archive (e.g. v0.1.0)
+  --upload               Upload resulting Universal zip to GitHub Release via gh
+  --install-selfsigned   Ad-hoc self-sign (without Apple restricted entitlements)
+                         and install to /Applications/ProxyVane.app
+  --skip-tests           Skip standalone macOS Swift logic tests
+  --cleanup-artifact     Remove local zip in MacOS/ProxyVane/output/ after upload
+  --repo <owner/repo>    Target GitHub repository (default: tianliangxing/proxy-vane)
+  -h, --help             Show this help
 EOF
 }
 
@@ -41,10 +42,8 @@ parse_args() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --tag) TAG="${2:-}"; shift 2 ;;
-      --auto) MODE="auto"; shift ;;
-      --signed) MODE="signed"; shift ;;
-      --unsigned) MODE="unsigned"; shift ;;
       --upload) DO_UPLOAD=1; shift ;;
+      --install-selfsigned) DO_INSTALL_SELFSIGNED=1; shift ;;
       --skip-tests) SKIP_TESTS=1; shift ;;
       --cleanup-artifact) CLEANUP_ARTIFACT=1; shift ;;
       --repo) REPO="${2:-}"; shift 2 ;;
@@ -57,208 +56,144 @@ parse_args() {
     echo "Error: --upload requires --tag <vX.Y.Z>" >&2
     exit 2
   fi
+
+  local build_ver
+  build_ver="$(grep -m1 '^VERSION=' "$MACOS_ROOT/build.sh" | cut -d'"' -f2)"
+  local proj_vers
+  proj_vers="$(grep "MARKETING_VERSION" "$MACOS_ROOT/ProxyVane.xcodeproj/project.pbxproj" | sed -E 's/.*= *([^;]+);.*/\1/' | sort -u)"
+  if [ "$proj_vers" != "$build_ver" ]; then
+    echo "Error: macOS version mismatch (build.sh=$build_ver, pbxproj=$proj_vers)" >&2
+    exit 1
+  fi
+
+  if [ -n "$TAG" ]; then
+    VERSION="${TAG#v}"
+    if [ "$VERSION" != "$build_ver" ]; then
+      echo "Error: --tag version ($VERSION) does not match macOS source version ($build_ver)" >&2
+      exit 1
+    fi
+  else
+    VERSION="$build_ver"
+  fi
 }
 
 cleanup() {
+  if [ "$CREATED_APP_XCCONFIG" -eq 1 ]; then
+    rm -f "$MACOS_ROOT/Signing-Config-app.xcconfig"
+  fi
+  if [ "$CREATED_EXT_XCCONFIG" -eq 1 ]; then
+    rm -f "$MACOS_ROOT/Signing-Config-ext.xcconfig"
+  fi
   if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
     rm -rf "$WORK_DIR"
   fi
 }
 
-check_versions() {
-  local build_sh_ver pbx_vers tag_ver
-  build_sh_ver="$(grep -m1 '^VERSION=' "$MAC_ROOT/build.sh" | cut -d'"' -f2)"
-  pbx_vers="$(grep 'MARKETING_VERSION' "$MAC_ROOT/ProxyVane.xcodeproj/project.pbxproj" | sed -E 's/.*= *([^;]+);.*/\1/' | sort -u)"
-
-  if [ -z "$build_sh_ver" ] || [ "$pbx_vers" != "$build_sh_ver" ]; then
-    echo "Error: version mismatch (build.sh='$build_sh_ver', pbxproj='$pbx_vers')" >&2
-    exit 1
-  fi
-
-  if [ -n "$TAG" ]; then
-    tag_ver="${TAG#v}"
-    if [ "$tag_ver" != "$build_sh_ver" ]; then
-      echo "Error: tag version '$tag_ver' does not match macOS VERSION '$build_sh_ver'" >&2
-      exit 1
-    fi
-  fi
-
-  VERSION="$build_sh_ver"
-  echo "Version check passed: $VERSION"
-}
-
 run_tests() {
   if [ "$SKIP_TESTS" -eq 1 ]; then
-    echo "Skipping tests (--skip-tests)."
+    echo "Skipping macOS logic tests (--skip-tests)."
     return
   fi
-
-  echo "Running macOS logic tests..."
-  CLANG_MODULE_CACHE_PATH="$WORK_DIR/test-clang-cache" \
-  DARWIN_USER_CACHE_DIR="$WORK_DIR/test-darwin-cache" \
-    bash "$REPO_ROOT/MacOS/tests/logic/run.sh"
-
-  local jsc_bin="/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
-  if [ -x "$jsc_bin" ]; then
-    echo "Running UI JavaScriptCore tests..."
-    (cd "$REPO_ROOT" && "$jsc_bin" -m ui/tests/reliability_tests.mjs)
-    (cd "$REPO_ROOT" && "$jsc_bin" -m ui/tests/ui_actions_tests.mjs)
-  else
-    echo "Warning: JavaScriptCore helper not found; skipping UI JS tests."
-  fi
+  echo "Running standalone macOS Swift logic tests..."
+  bash "$REPO_ROOT/MacOS/tests/logic/run.sh"
 }
 
-has_signing_setup() {
-  [ -f "$MAC_ROOT/Signing-Config-app.xcconfig" ] \
-    && [ -f "$MAC_ROOT/Signing-Config-ext.xcconfig" ] \
-    && security find-identity -v -p codesigning 2>/dev/null | grep -q "Developer ID Application"
-}
-
-detect_signing_mode() {
-  if [ "$MODE" = "unsigned" ]; then
-    EFFECTIVE_MODE="unsigned"
-  elif [ "$MODE" = "signed" ]; then
-    if ! has_signing_setup; then
-      echo "Error: --signed requested, but Signing-Config-*.xcconfig or Developer ID Application identity is missing." >&2
-      exit 1
-    fi
-    EFFECTIVE_MODE="signed"
-  else
-    if has_signing_setup; then
-      EFFECTIVE_MODE="signed"
-    else
-      EFFECTIVE_MODE="unsigned"
-      echo "Warning: no Developer ID Application identity or Signing-Config-*.xcconfig found; building UNSIGNED universal archive."
-    fi
-  fi
-  echo "Build mode: $EFFECTIVE_MODE"
-}
-
-prepare_isolated_sources() {
-  mkdir -p "$WORK_DIR/src"
-  cp -R "$REPO_ROOT/MacOS" "$REPO_ROOT/ui" "$WORK_DIR/src/"
-  cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$WORK_DIR/src/"
-
-  if [ "$EFFECTIVE_MODE" = "unsigned" ]; then
-    cat <<'EOF' > "$WORK_DIR/src/MacOS/ProxyVane/Signing-Config-app.xcconfig"
+prepare_xcconfigs() {
+  if [ ! -f "$MACOS_ROOT/Signing-Config-app.xcconfig" ]; then
+    cat <<'EOF' > "$MACOS_ROOT/Signing-Config-app.xcconfig"
 PRODUCT_NAME = ProxyVane
 PRODUCT_BUNDLE_IDENTIFIER = io.github.shuangxingtian.proxyvane
 PRODUCT_MODULE_NAME = ProxyVane
 EOF
-    cat <<'EOF' > "$WORK_DIR/src/MacOS/ProxyVane/Signing-Config-ext.xcconfig"
+    CREATED_APP_XCCONFIG=1
+  fi
+  if [ ! -f "$MACOS_ROOT/Signing-Config-ext.xcconfig" ]; then
+    cat <<'EOF' > "$MACOS_ROOT/Signing-Config-ext.xcconfig"
 PRODUCT_NAME = io.github.shuangxingtian.proxyvane.extension
 PRODUCT_BUNDLE_IDENTIFIER = io.github.shuangxingtian.proxyvane.extension
 PRODUCT_MODULE_NAME = ProxyVaneExtension
 EOF
+    CREATED_EXT_XCCONFIG=1
   fi
 }
 
-verify_universal() {
-  local bin="$1"
+assert_universal() {
+  local binary="$1"
   local archs
-  archs="$(lipo -archs "$bin")"
-  echo "  archs: $archs ($bin)"
+  archs="$(lipo -archs "$binary" 2>/dev/null || echo "")"
   if [[ "$archs" != *"arm64"* || "$archs" != *"x86_64"* ]]; then
-    echo "Error: binary is not universal: $bin ($archs)" >&2
+    echo "Error: $binary is not universal (found: ${archs:-none})" >&2
     exit 1
   fi
+  echo "  universal ok: $binary ($archs)"
 }
 
-build_universal() {
+build_macos_app() {
   local dev_dir="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
-  local proj="$WORK_DIR/src/MacOS/ProxyVane/ProxyVane.xcodeproj"
-  local derived="$WORK_DIR/DerivedData"
+  echo "Building unsigned Universal macOS Release app via local Xcode..."
+  DEVELOPER_DIR="$dev_dir" xcodebuild \
+    -project "$MACOS_ROOT/ProxyVane.xcodeproj" \
+    -scheme ProxyVane \
+    -configuration Release \
+    -derivedDataPath "$WORK_DIR/DerivedData" \
+    ARCHS="arm64 x86_64" \
+    ONLY_ACTIVE_ARCH=NO \
+    CODE_SIGNING_ALLOWED=NO \
+    CODE_SIGNING_REQUIRED=NO \
+    CODE_SIGN_IDENTITY="" \
+    PROVISIONING_PROFILE_SPECIFIER="" \
+    DEVELOPMENT_TEAM="" \
+    clean build
 
-  echo "Building universal Release binary (arm64 + x86_64)..."
-  if [ "$EFFECTIVE_MODE" = "signed" ]; then
-    DEVELOPER_DIR="$dev_dir" \
-    CLANG_MODULE_CACHE_PATH="$WORK_DIR/clang-cache" \
-      xcodebuild \
-        -project "$proj" \
-        -scheme ProxyVane \
-        -configuration Release \
-        -derivedDataPath "$derived" \
-        ARCHS="arm64 x86_64" \
-        ONLY_ACTIVE_ARCH=NO \
-        build
-  else
-    DEVELOPER_DIR="$dev_dir" \
-    CLANG_MODULE_CACHE_PATH="$WORK_DIR/clang-cache" \
-      xcodebuild \
-        -project "$proj" \
-        -scheme ProxyVane \
-        -configuration Release \
-        -derivedDataPath "$derived" \
-        ARCHS="arm64 x86_64" \
-        ONLY_ACTIVE_ARCH=NO \
-        CODE_SIGNING_ALLOWED=NO \
-        CODE_SIGNING_REQUIRED=NO \
-        CODE_SIGN_IDENTITY="" \
-        PROVISIONING_PROFILE_SPECIFIER="" \
-        DEVELOPMENT_TEAM="" \
-        build
-  fi
-
-  local app_path="$derived/Build/Products/Release/ProxyVane.app"
-  local ext_bin="$app_path/Contents/Library/SystemExtensions/io.github.shuangxingtian.proxyvane.extension.systemextension/Contents/MacOS/io.github.shuangxingtian.proxyvane.extension"
-  echo "Verifying universal slices..."
-  verify_universal "$app_path/Contents/MacOS/ProxyVane"
-  verify_universal "$ext_bin"
+  local app_path="$WORK_DIR/DerivedData/Build/Products/Release/ProxyVane.app"
   for notice in LICENSE THIRD_PARTY_NOTICES.md; do
     if [ ! -f "$app_path/Contents/Resources/$notice" ]; then
       echo "Error: missing $notice in $app_path/Contents/Resources/" >&2
       exit 1
     fi
   done
-}
 
-notarize_if_configured() {
-  local target="$1"
-  if [ -n "${NOTARY_PROFILE:-}" ]; then
-    echo "Notarizing with keychain profile '$NOTARY_PROFILE'..."
-    xcrun notarytool submit "$target" --keychain-profile "$NOTARY_PROFILE" --wait
-    xcrun stapler staple "$target"
-  elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; then
-    echo "Notarizing with Apple ID credentials..."
-    xcrun notarytool submit "$target" \
-      --apple-id "$APPLE_ID" \
-      --password "$APPLE_APP_PASSWORD" \
-      --team-id "$APPLE_TEAM_ID" \
-      --wait
-    xcrun stapler staple "$target"
-  else
-    echo "Skipping notarization (no NOTARY_PROFILE or APPLE_ID/APPLE_APP_PASSWORD/APPLE_TEAM_ID configured)."
+  assert_universal "$app_path/Contents/MacOS/ProxyVane"
+  local ext_bin="$app_path/Contents/Library/SystemExtensions/io.github.shuangxingtian.proxyvane.extension.systemextension/Contents/MacOS/io.github.shuangxingtian.proxyvane.extension"
+  if [ ! -f "$ext_bin" ]; then
+    echo "Error: missing embedded system extension binary at $ext_bin" >&2
+    exit 1
   fi
+  assert_universal "$ext_bin"
 }
 
-package_artifact() {
+package_zip() {
   local app_path="$WORK_DIR/DerivedData/Build/Products/Release/ProxyVane.app"
   mkdir -p "$OUTPUT_DIR"
+  ARTIFACT_PATH="$OUTPUT_DIR/ProxyVane-macOS-v${VERSION}-Universal-unsigned.zip"
+  rm -f "$ARTIFACT_PATH"
+  ditto -c -k --keepParent "$app_path" "$ARTIFACT_PATH"
+  echo "Packaged macOS Universal archive: $ARTIFACT_PATH"
+  ls -lh "$ARTIFACT_PATH"
+}
 
-  if [ "$EFFECTIVE_MODE" = "signed" ]; then
-    local app_zip="$WORK_DIR/ProxyVane-notary.zip"
-    ditto -c -k --keepParent "$app_path" "$app_zip"
-    if [ -n "${NOTARY_PROFILE:-}" ] || { [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; }; then
-      notarize_if_configured "$app_zip"
-      xcrun stapler staple "$app_path"
-    fi
-
-    rm -rf "$OUTPUT_DIR/ProxyVane.app"
-    cp -R "$app_path" "$OUTPUT_DIR/ProxyVane.app"
-    (cd "$MAC_ROOT" && bash build.sh)
-    ARTIFACT_PATH="$OUTPUT_DIR/ProxyVane-v${VERSION}-Universal-Installer.pkg"
-    if [ ! -f "$ARTIFACT_PATH" ]; then
-      echo "Error: expected installer not found at $ARTIFACT_PATH" >&2
-      exit 1
-    fi
-  else
-    ARTIFACT_PATH="$OUTPUT_DIR/ProxyVane-macOS-v${VERSION}-Universal-unsigned.zip"
-    rm -f "$ARTIFACT_PATH"
-    ditto -c -k --keepParent "$app_path" "$ARTIFACT_PATH"
+install_selfsigned_app() {
+  if [ "$DO_INSTALL_SELFSIGNED" -ne 1 ]; then
+    return
   fi
 
-  echo "Packaged artifact: $ARTIFACT_PATH"
-  ls -lh "$ARTIFACT_PATH"
+  local built_app="$WORK_DIR/DerivedData/Build/Products/Release/ProxyVane.app"
+  local stage_app="$WORK_DIR/ProxyVane-selfsigned.app"
+  ditto "$built_app" "$stage_app"
+
+  local ext_bundle="$stage_app/Contents/Library/SystemExtensions/io.github.shuangxingtian.proxyvane.extension.systemextension"
+  if [ -d "$ext_bundle" ]; then
+    codesign --force --sign - --timestamp=none "$ext_bundle"
+  fi
+  codesign --force --sign - --timestamp=none "$stage_app"
+  codesign --verify --deep --strict --verbose=2 "$stage_app"
+
+  pkill -x ProxyVane 2>/dev/null || true
+  sleep 0.5
+  rm -rf /Applications/ProxyVane.app
+  ditto "$stage_app" /Applications/ProxyVane.app
+  xattr -dr com.apple.quarantine /Applications/ProxyVane.app 2>/dev/null || true
+  echo "Installed ad-hoc self-signed app to /Applications/ProxyVane.app"
 }
 
 upload_artifact() {
@@ -279,14 +214,13 @@ upload_artifact() {
 main() {
   parse_args "$@"
   trap cleanup EXIT
-  WORK_DIR="$(mktemp -d /tmp/pb-mac-release.XXXXXX)"
+  WORK_DIR="$(mktemp -d /tmp/pv-macos-release.XXXXXX)"
 
-  check_versions
   run_tests
-  detect_signing_mode
-  prepare_isolated_sources
-  build_universal
-  package_artifact
+  prepare_xcconfigs
+  build_macos_app
+  package_zip
+  install_selfsigned_app
   upload_artifact
 }
 

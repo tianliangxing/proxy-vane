@@ -1,7 +1,9 @@
 name: Release ProxyVane (Desktop)
 
-# Tier 1 desktop release workflow (Windows, macOS, Linux).
-# iOS and Android releases are intentionally deferred and excluded from this workflow.
+# Automated GitHub Actions builds Windows + Linux (x64 & arm64) on tag push.
+# macOS Universal (.zip) and iOS (.ipa) are built and uploaded locally via Xcode
+# using `scripts/release-apple-local.sh --tag vX.Y.Z --upload --publish` to avoid
+# congested GitHub macOS runner queues. GitHub macOS build remains opt-in via workflow_dispatch.
 on:
   push:
     tags:
@@ -19,14 +21,14 @@ on:
         default: false
         type: boolean
       draft:
-        description: 'Create release as draft (recommended until signed macOS upload)'
+        description: 'Create release as draft (publish after local Xcode macOS/iOS upload)'
         required: false
         default: true
         type: boolean
       build_macos:
-        description: 'Also build unsigned macOS Universal archive on GitHub macos-15 runner'
+        description: 'Opt-in: build unsigned macOS Universal archive on GitHub macos-15 runner (default false; prefer local Xcode)'
         required: false
-        default: true
+        default: false
         type: boolean
 
 permissions:
@@ -60,8 +62,9 @@ jobs:
           VERSION="${TAG#v}"
           CARGO_VER="$(grep -m1 '^version = ' desktop-tauri/Cargo.toml | cut -d'"' -f2)"
           MAC_VER="$(grep -m1 '^VERSION=' MacOS/ProxyVane/build.sh | cut -d'"' -f2)"
-          if [ "$VERSION" != "$CARGO_VER" ] || [ "$VERSION" != "$MAC_VER" ]; then
-            echo "::error::Release tag version ($VERSION) does not match source versions (desktop-tauri=$CARGO_VER, macOS=$MAC_VER)"
+          IOS_VER="$(grep -m1 'MARKETING_VERSION:' iOS/project.yml | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [ "$VERSION" != "$CARGO_VER" ] || [ "$VERSION" != "$MAC_VER" ] || [ "$VERSION" != "$IOS_VER" ]; then
+            echo "::error::Release tag version ($VERSION) does not match source versions (desktop-tauri=$CARGO_VER, macOS=$MAC_VER, iOS=$IOS_VER)"
             exit 1
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -236,9 +239,9 @@ jobs:
           retention-days: 30
 
   macos:
-    name: macOS (Universal App, unsigned)
+    name: macOS (Universal App, unsigned - opt-in)
     needs: prepare-release
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.build_macos == true }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_macos == true }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:

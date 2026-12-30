@@ -16,7 +16,7 @@ VERSION=""
 DO_UPLOAD=0
 SKIP_TESTS=0
 CLEANUP_ARTIFACT=0
-REPO="ShuangxingTian/proxy-vane"
+REPO="tianliangxing/proxy-vane"
 WORK_DIR=""
 XCODEGEN_BIN=""
 ARTIFACT_PATH=""
@@ -30,7 +30,7 @@ Options:
   --upload             Upload resulting IPA to GitHub Release via gh
   --skip-tests         Skip standalone iOS logic tests
   --cleanup-artifact   Remove local IPA in iOS/build/ after upload
-  --repo <owner/repo>  Target GitHub repository (default: ShuangxingTian/proxy-vane)
+  --repo <owner/repo>  Target GitHub repository (default: tianliangxing/proxy-vane)
   -h, --help           Show this help
 EOF
 }
@@ -53,10 +53,16 @@ parse_args() {
     exit 2
   fi
 
+  local ios_ver
+  ios_ver="$(grep -m1 'MARKETING_VERSION:' "$IOS_ROOT/project.yml" | sed -E 's/.*"([^"]+)".*/\1/')"
   if [ -n "$TAG" ]; then
     VERSION="${TAG#v}"
+    if [ "$VERSION" != "$ios_ver" ]; then
+      echo "Error: --tag version ($VERSION) does not match iOS project.yml MARKETING_VERSION ($ios_ver)" >&2
+      exit 1
+    fi
   else
-    VERSION="$(grep -m1 'MARKETING_VERSION:' "$IOS_ROOT/project.yml" | sed -E 's/.*"([^"]+)".*/\1/')"
+    VERSION="$ios_ver"
   fi
 }
 
