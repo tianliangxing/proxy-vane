@@ -93,8 +93,8 @@ main() {
   if [ "$DO_PUBLISH" -eq 1 ]; then
     echo "=== [Apple Local Release] Publishing GitHub Release $TAG ==="
     gh -R "$REPO" release edit "$TAG" --draft=false --latest
-    gh -R "$REPO" release view "$TAG" --json tagName,name,isDraft,isLatest,url,assets \
-      --jq '{tagName, name, isDraft, isLatest, url, assets: [.assets[] | {name, size}]}'
+    gh -R "$REPO" release view "$TAG" --json tagName,name,isDraft,publishedAt,url,assets \
+      --jq '{tagName, name, isDraft, publishedAt, url, assets: [.assets[] | {name, size}]}'
   fi
 }
 
