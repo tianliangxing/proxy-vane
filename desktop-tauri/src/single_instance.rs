@@ -107,6 +107,12 @@ mod platform {
     // strictly outlives the listener thread because `Drop` joins the thread first.
     unsafe impl Send for SendHandle {}
 
+    impl SendHandle {
+        fn raw(self) -> HANDLE {
+            self.0
+        }
+    }
+
     pub struct SingleInstanceGuard {
         _mutex: OwnedHandle,
         wakeup_event: Option<OwnedHandle>,
@@ -179,8 +185,8 @@ mod platform {
             let spawned = thread::Builder::new()
                 .name("single-instance".into())
                 .spawn(move || loop {
-                    // SAFETY: `ev_handle.0` stays valid until `SingleInstanceGuard::drop` joins this thread.
-                    let wait = unsafe { WaitForSingleObject(ev_handle.0, INFINITE) };
+                    // SAFETY: `ev_handle` stays valid until `SingleInstanceGuard::drop` joins this thread.
+                    let wait = unsafe { WaitForSingleObject(ev_handle.raw(), INFINITE) };
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
