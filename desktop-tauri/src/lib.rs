@@ -8,6 +8,7 @@ mod ipc_windows;
 mod models;
 mod profile_store;
 mod proxy_tester;
+mod single_instance;
 mod tray;
 
 use controller::AppController;
@@ -182,6 +183,14 @@ fn close_outcome(close_to_tray: bool) -> CloseOutcome {
     }
 }
 
+fn app_title_for_locale(locale: &str) -> &'static str {
+    tray::tray_strings(locale).app_name
+}
+
+fn apply_window_title(win: &tauri::WebviewWindow, locale: &str) {
+    let _ = win.set_title(app_title_for_locale(locale));
+}
+
 fn apply_window_icon(win: &tauri::WebviewWindow) {
     if let Ok(win_icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png")) {
         let _ = win.set_icon(win_icon);
@@ -202,7 +211,12 @@ fn log_activity_error(app: &AppHandle, message: String) {
 }
 
 fn build_main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, tauri::Error> {
-    if let Some(cfg) = app
+    let locale = app
+        .try_state::<Arc<TrayLocale>>()
+        .map(|l| l.get())
+        .unwrap_or_else(|| "zh-CN".to_string());
+    let title = app_title_for_locale(&locale);
+    if let Some(mut cfg) = app
         .config()
         .app
         .windows
@@ -211,10 +225,11 @@ fn build_main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, tauri::Err
         .or_else(|| app.config().app.windows.first())
         .cloned()
     {
+        cfg.title = title.to_string();
         return tauri::WebviewWindowBuilder::from_config(app, &cfg)?.build();
     }
     tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::default())
-        .title("ProxyVane")
+        .title(title)
         .inner_size(1240.0, 780.0)
         .min_inner_size(960.0, 640.0)
         .resizable(true)
@@ -224,6 +239,9 @@ fn build_main_window(app: &AppHandle) -> Result<tauri::WebviewWindow, tauri::Err
 
 pub(crate) fn restore_or_create_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
+        if let Some(locale) = app.try_state::<Arc<TrayLocale>>() {
+            apply_window_title(&w, &locale.get());
+        }
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
@@ -239,6 +257,9 @@ pub(crate) fn restore_or_create_main_window(app: &AppHandle) {
                 let _ = gate.take_dirty();
             }
             apply_window_icon(&win);
+            if let Some(locale) = app.try_state::<Arc<TrayLocale>>() {
+                apply_window_title(&win, &locale.get());
+            }
             let _ = win.show();
             let _ = win.set_focus();
         }
@@ -323,6 +344,9 @@ fn pb_set_app_locale(
     tray_locale: State<'_, Arc<TrayLocale>>,
 ) -> serde_json::Value {
     let normalized = tray_locale.set(&locale);
+    if let Some(win) = app.get_webview_window("main") {
+        apply_window_title(&win, normalized);
+    }
     refresh_tray_menu(&app);
     serde_json::json!({ "ok": true, "locale": normalized })
 }
@@ -542,8 +566,23 @@ fn pb_check_updates() -> UpdateInfo {
 }
 
 pub fn run() {
+    let mut single_instance = match single_instance::SingleInstanceGuard::acquire() {
+        single_instance::AcquireOutcome::Primary(guard) => guard,
+        single_instance::AcquireOutcome::Secondary => return,
+    };
+
     let app = tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some(mut guard) = single_instance.take() {
+                let app_for_activate = app.handle().clone();
+                guard.start_listener(move || {
+                    let handle = app_for_activate.clone();
+                    let _ = app_for_activate.run_on_main_thread(move || {
+                        restore_or_create_main_window(&handle);
+                    });
+                });
+                app.manage(guard);
+            }
             #[cfg(windows)]
             let store = std::env::var_os("PROXYVANE_E2E_CONFIG_ROOT")
                 .map(|root| ProfileStore::open_in(std::path::PathBuf::from(root)))
@@ -652,6 +691,7 @@ pub fn run() {
 
             if let Some(win) = app.get_webview_window("main") {
                 apply_window_icon(&win);
+                apply_window_title(&win, &tray_locale.get());
             }
 
             Ok(())
@@ -760,6 +800,14 @@ mod tests {
         assert!(gate.is_exiting());
         assert!(!gate.should_prevent_exit(None));
         assert!(!gate.should_prevent_exit(Some(0)));
+    }
+
+    #[test]
+    fn app_title_matches_active_locale() {
+        assert_eq!(app_title_for_locale("zh-CN"), "寻风");
+        assert_eq!(app_title_for_locale("zh"), "寻风");
+        assert_eq!(app_title_for_locale("en"), "ProxyVane");
+        assert_eq!(app_title_for_locale("en-US"), "ProxyVane");
     }
 
     #[test]

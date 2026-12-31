@@ -188,6 +188,10 @@ if ($runStatic) {
     if ($iu) { $rights = for ($i = 0; $i -lt $iu.Length; $i += 2) { $iu.Substring($i, 2) }; Check (-not ($rights | Where-Object { 'WP','DT','WD','WO','DC','SD' -contains $_ })) 'interactive users may start the service but not stop/reconfigure/delete it' }
     Check ($nsi -match "sc delete ProxyVaneSvc" -and $nsi -match 'localgroup "ProxyVane Users" /delete' -and $nsi -match 'AllowedSids') 'uninstaller removes the service, the group and the saved SIDs'
     Check ($nsi -match 'netsh advfirewall firewall delete rule') 'uninstaller/installer clean up firewall rules'
+    Check ($nsi -notmatch 'DeleteRegKey\s+HKLM\s+"SYSTEM\\CurrentControlSet\\Services\\WinDivert"') 'installer does not rip out WinDivert SCM registry key directly behind SCM'
+    Check ($nsi -match '!macro StopServiceAndWait' -and $nsi -match '!insertmacro StopServiceAndWait\s+install_svc\s+ProxyVaneSvc') 'installer polls until ProxyVaneSvc stops before touching WinDivert'
+    Check ($nsi -match 'fc /b "\$PLUGINSDIR\\WinDivert64\.sys" "\$INSTDIR\\WinDivert64\.sys"') 'installer skips overwriting an already-loaded byte-identical WinDivert64.sys'
+    Check ($nsi -match 'verify_svc_loop:' -and $nsi -match 'verify_svc_failed:') 'installer verifies ProxyVaneSvc is running after install and warns if blocked by AV'
     $expectedFiles = @('ProxyVane.exe','proxyvane-cli.exe','ProxyVaneCore.dll','ProxyVaneSvc.exe','WinDivert.dll','WinDivert64.sys','LICENSE','THIRD_PARTY_NOTICES.md')
     $lowerFiles = @($expectedFiles | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object -Unique)
     Check ($lowerFiles.Count -eq $expectedFiles.Count) 'packaged Windows output filenames are unique case-insensitively'

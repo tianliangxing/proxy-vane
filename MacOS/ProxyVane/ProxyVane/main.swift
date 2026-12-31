@@ -6,5 +6,8 @@ import SwiftUI
 if CLIArguments.isCLI(CommandLine.arguments) {
     CLI.run(arguments: CommandLine.arguments)
 } else {
+    guard SingleInstanceGuard.acquireOrActivateExisting() else {
+        exit(0)
+    }
     ProxyVaneGUIApp.main()
 }

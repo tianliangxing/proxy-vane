@@ -310,6 +310,7 @@ final class WebBridgeHandler: NSObject, WKScriptMessageHandler {
             let raw = (params["locale"] as? String) ?? "zh-CN"
             let normalized = raw.lowercased().hasPrefix("zh") ? "zh-CN" : "en"
             UserDefaults.standard.set(normalized, forKey: "uiLocale")
+            AppDelegate.applyWindowTitle(for: normalized)
             AppDelegate.shared?.refreshPopoverContent()
             return ["ok": true, "locale": normalized]
 

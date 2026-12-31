@@ -4,6 +4,15 @@ import { icon } from '../icons.js';
 import { esc, isSystemNoiseProcess } from '../utils.js';
 import { setText } from '../dom.js';
 
+export function shouldShowSidebarBrand(
+  platform = store.platform,
+  hasTauriHost = typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__),
+) {
+  if (hasTauriHost) return false;
+  const normalized = String(platform || '').toLowerCase();
+  return !normalized.startsWith('windows') && !normalized.startsWith('linux');
+}
+
 export function mountSidebar(actions) {
   const el = document.getElementById('sidebar');
   if (!el) return;
@@ -24,7 +33,7 @@ export function mountSidebar(actions) {
         aria-label="${esc(t('sidebar.expand'))}"
       >
         <span class="nav-icon">${icon('panelLeft', 16)}</span>
-        <span class="rail-label" style="font-weight:650;color:var(--text-primary)">${esc(t('appName'))}</span>
+        <span class="rail-label" id="sb-brand-label" style="font-weight:650;color:var(--text-primary)">${esc(t('appName'))}</span>
       </button>
     </div>
 
@@ -75,10 +84,21 @@ export function updateSidebar() {
   el.classList.toggle('expanded', expanded);
 
   const toggleBtn = el.querySelector('#btn-sidebar-toggle');
+  const brandLabel = el.querySelector('#sb-brand-label');
+  const showBrand = shouldShowSidebarBrand(store.platform);
   if (toggleBtn) {
     const tip = expanded ? t('sidebar.collapse') : t('sidebar.expand');
+    toggleBtn.classList.toggle('icon-only', !showBrand);
     toggleBtn.setAttribute('data-tooltip', tip);
     toggleBtn.setAttribute('aria-label', tip);
+    if (expanded && !showBrand) {
+      toggleBtn.setAttribute('title', tip);
+    } else {
+      toggleBtn.removeAttribute('title');
+    }
+  }
+  if (brandLabel) {
+    brandLabel.hidden = !showBrand;
   }
 
   el.querySelectorAll('[data-nav]').forEach((btn) => {
